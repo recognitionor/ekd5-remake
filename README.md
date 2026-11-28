@@ -103,9 +103,10 @@ cd ekd5-remake
 `./scripts/setup.sh` 가 자동으로 처리하는 일:
 1. `rustup` 및 `wasm32-unknown-unknown` 타깃 확인·설치
 2. 명령줄 도구(`target/release/ekd5`) 및 웹 엔진(`web/ekd5_web.wasm`) 빌드
-3. **`data/` 게임 자료 복원** (아래 두 가지 중 선택):
-   - **방법 1 — 내 비공개 배포 서버에서 바로 내려받기 (추천)**: 새 컴퓨터에 원작 CD나 설치본을 USB로 옮길 필요 없이, 기존에 배포해 둔 Cloudflare Pages 주소와 비밀번호만 입력하면 `scripts/pull-data.py` 가 모든 자료(E5·EEX·WAV·BGM·동영상·아이콘)를 내려받고 로컬 전용 `LOCAL.md` 와 `deploy/wrangler.toml` 까지 자동 생성합니다.
-   - **방법 2 — 원작 설치 폴더에서 직접 추출하기**: `./scripts/setup.sh --from-disk "<조조전 설치 폴더>" ["<CD 이미지.ccd>"]`
+3. **`re/out/`(역공학 디컴파일 산출물) 및 `data/`(원작 자료) 복원**:
+   - **자동 복원 (저장소 주인 전용)**: GitHub 계정(`gh auth login` 또는 Git 자격 증명)이 연결되어 있으면 별도 입력 없이 비공개 저장소(`recognitionor/ekd5-private`)에서 `re/out/`, `data/`(380개 파일), `deploy/wrangler.toml`까지 한 번에 자동 복원합니다.
+   - **대체 방법 1 — 비공개 배포 서버에서 내려받기**: `./scripts/setup.sh --from-server` (사이트 주소·비밀번호 입력)
+   - **대체 방법 2 — 원작 설치 폴더에서 직접 추출하기**: `./scripts/setup.sh --from-disk "<조조전 설치 폴더>" ["<CD 이미지.ccd>"]`
 4. `deploy/functions/_middleware.js` 잠금 미들웨어 배치 및 60틱 헤드리스 구동 점검
 
 ### 2. 자주 쓰는 명령어 (실행 · 시험 · 배포)

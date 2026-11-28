@@ -2,7 +2,8 @@
 # 새 컴퓨터에서 git clone 직후 개발·실행·배포 환경을 한 번에 준비하는 스크립트.
 #
 # 사용법:
-#   ./scripts/setup.sh                                   # 대화형 (배포 서버에서 data/ 받기 추천)
+#   ./scripts/setup.sh                                   # 비공개 Git(ekd5-private)에서 re/out + data 자동 복원 (실패 시 서버/디스크 선택)
+#   ./scripts/setup.sh --from-git                        # 비공개 Git(recognitionor/ekd5-private)에서 강제 복원
 #   ./scripts/setup.sh --from-server                     # 배포된 비공개 Pages에서 data/ 자동 복원
 #   ./scripts/setup.sh --from-disk "<설치 폴더>" [CD.ccd] # 원작 설치 폴더(+선택 CD)에서 직접 추출
 #   ./scripts/setup.sh --skip-data                       # 도구·빌드·배포 설정만 먼저 준비
@@ -12,9 +13,14 @@ cd "$(dirname "$0")/.."
 MODE="auto"
 DISK_DIR=""
 CD_FILE=""
+PRIV_REPO="${EKD5_PRIVATE_REPO:-https://github.com/recognitionor/ekd5-private.git}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --from-git)
+      MODE="git"
+      shift
+      ;;
     --from-server)
       MODE="server"
       shift
@@ -37,7 +43,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -103,11 +109,45 @@ cargo build --release -p ekd5-cli
 ./scripts/build-web.sh
 
 echo ""
-echo "=== [3/4] 게임 자료(data/) 및 배포 폴더(deploy/) 준비 ==="
-if [ -f data/DATA.E5 ] && [ "$MODE" = "auto" ]; then
-  echo "  ✓ 기존 data/ 폴더가 이미 준비되어 있습니다."
-elif [ "$MODE" = "skip" ]; then
-  echo "  → --skip-data 지정됨: data/ 복원을 건너뜁니다."
+echo "=== [3/4] 역공학 산출물(re/out)·게임 자료(data/)·배포 설정(deploy/) 준비 ==="
+
+pull_from_private_git() {
+  TMP_PRIV=$(mktemp -d)
+  echo "  → 비공개 저장소($PRIV_REPO)에서 re/out 및 data/ 가져오는 중..."
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    CLONE_OK=0
+    gh repo clone recognitionor/ekd5-private "$TMP_PRIV/repo" -- --depth 1 && CLONE_OK=1 || true
+  else
+    CLONE_OK=0
+    git clone --depth 1 "$PRIV_REPO" "$TMP_PRIV/repo" && CLONE_OK=1 || true
+  fi
+  if [ "$CLONE_OK" != "1" ]; then
+    rm -rf "$TMP_PRIV"
+    return 1
+  fi
+  if [ -d "$TMP_PRIV/repo/re/out" ]; then
+    mkdir -p re/out
+    cp -R "$TMP_PRIV/repo/re/out/." re/out/
+    echo "  ✓ re/out/ 역공학 산출물 복원 완료"
+  fi
+  if [ -d "$TMP_PRIV/repo/data" ]; then
+    mkdir -p data
+    cp -R "$TMP_PRIV/repo/data/." data/
+    echo "  ✓ data/ 원작 게임 자료 복원 완료"
+  fi
+  if [ -f "$TMP_PRIV/repo/deploy/wrangler.toml" ] && [ ! -f deploy/wrangler.toml ]; then
+    mkdir -p deploy
+    cp "$TMP_PRIV/repo/deploy/wrangler.toml" deploy/wrangler.toml
+    echo "  ✓ deploy/wrangler.toml 복원 완료"
+  fi
+  rm -rf "$TMP_PRIV"
+  return 0
+}
+
+if [ "$MODE" = "skip" ]; then
+  echo "  → --skip-data 지정됨: 자료 복원을 건너뜁니다."
+elif [ "$MODE" = "git" ]; then
+  pull_from_private_git
 elif [ "$MODE" = "server" ]; then
   python3 scripts/pull-data.py
 elif [ "$MODE" = "disk" ]; then
@@ -116,12 +156,17 @@ elif [ "$MODE" = "disk" ]; then
     python3 -I scripts/extract-cd.py "$CD_FILE" data
   fi
 else
-  if [ -n "${EKD5_SITE_URL:-}" ] || [ -f LOCAL.md ]; then
+  if [ -f data/DATA.E5 ] && [ -f re/out/decompiled.c ]; then
+    echo "  ✓ data/ 와 re/out/ 이 이미 모두 준비되어 있습니다."
+  elif pull_from_private_git; then
+    :
+  elif [ -f data/DATA.E5 ]; then
+    echo "  ✓ 기존 data/ 폴더가 준비되어 있습니다. (re/out 은 비공개 Git 로그인 후 ./scripts/setup.sh --from-git 으로 받을 수 있습니다)"
+  elif [ -n "${EKD5_SITE_URL:-}" ] || [ -f LOCAL.md ]; then
     python3 scripts/pull-data.py
   elif [ -t 0 ]; then
-    echo "게임 자료(data/)는 저작권 보호를 위해 Git에 포함되지 않습니다."
-    echo "복원 방법을 선택해 주세요:"
-    echo "  1) 기존에 배포해 둔 내 비공개 사이트(Cloudflare Pages)에서 바로 내려받기 [추천 — CD/설치본 불필요]"
+    echo "비공개 Git 자동 복원에 실패했습니다 (gh auth login 필요). 대체 방법을 선택해 주세요:"
+    echo "  1) 기존에 배포해 둔 내 비공개 사이트(Cloudflare Pages)에서 내려받기"
     echo "  2) 이 컴퓨터에 있는 원작 《삼국지 조조전》 설치 폴더에서 추출하기"
     echo "  3) 나중에 준비하기 (건너뛰기)"
     printf "선택 [1/2/3, 기본 1]: "
@@ -145,7 +190,7 @@ else
         ;;
     esac
   else
-    echo "  ! 비대화형 실행이며 data/ 가 없습니다. EKD5_SITE_URL / EKD5_PASSWORD 설정 후 python3 scripts/pull-data.py 를 실행하세요."
+    echo "  ! 비대화형 실행이며 자료가 없습니다. gh auth login 후 ./scripts/setup.sh 를 다시 실행하세요."
   fi
 fi
 

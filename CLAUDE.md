@@ -14,7 +14,7 @@
 - 사이트 비밀번호 변경이나 저장소·배포 공개 여부 변경은 사용자의 명시적 요청 없이는 절대 수행하지 않습니다.
 
 ## 3. 새 환경 점검 및 주요 명령어
-- **클론 직후 환경·자료 일괄 준비** (`data/`, `deploy/`, CLI·WASM 빌드까지 한 번에 수행):
+- **클론 직후 환경·자료 일괄 준비** (비공개 Git `recognitionor/ekd5-private` 에서 `re/out/`, `data/`, `deploy/` 무인 복원 + CLI·WASM 빌드까지 한 번에 수행):
   ```sh
   ./scripts/setup.sh
   ```

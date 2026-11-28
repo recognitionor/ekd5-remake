@@ -5,7 +5,7 @@
 커밋: `git -c user.name=recognitionor -c user.email=32305874+recognitionor@users.noreply.github.com commit`
 
 ## 새 환경 세팅 및 자료 만들기
-- 새 컴퓨터 원클릭 복원: `./scripts/setup.sh` (Rust + `wasm32-unknown-unknown` 점검·설치 → CLI/WASM 빌드 → `scripts/pull-data.py` 로 기존 비공개 배포 서버에서 `data/` 전체 내려받기 또는 원작 디스크 추출 → `deploy/` 미들웨어·`wrangler.toml` 구성 → 구동 점검)
+- 새 컴퓨터 원클릭 복원: `./scripts/setup.sh` (Rust + `wasm32-unknown-unknown` 점검·설치 → CLI/WASM 빌드 → 비공개 Git `recognitionor/ekd5-private` 에서 `re/out/`·`data/`·`deploy/wrangler.toml` 무인 자동 복원 [실패 시 `scripts/pull-data.py` 또는 원작 디스크 추출] → `deploy/` 미들웨어 구성 → 구동 점검)
 - 로컬 개발 서버: `./scripts/dev.sh` (`web/ekd5_web.wasm` 빌드 후 `http://localhost:8080` 실행)
 - 원작 설치본에서 직접 추출할 때:
   - `ekd5 extract <설치 폴더> data` (E5/EEX/WAV + DLL 아이콘 → ICONS.BIN + EXE 튜토리얼 대사·직업·지형 → TUTOR.TXT / JOBS.TXT / TERRAIN.TXT)

@@ -31,7 +31,7 @@ OPTIONAL_EXTRAS = (
     [f"BGM{i:02d}.m4a" for i in range(1, 26)]
     + ["LOGO.mp4", "OPEN.mp4", "END.mp4"]
     + ["icon-180.png", "icon-192.png", "icon-512.png"]
-    + [f"MCALL{i:02d}.E5" for i in range(0, 26)]
+    + [f"MCALL{i:02d}.E5" for i in range(0, 60)]
     + [f"HM{i:02d}.E5" for i in range(0, 60)]
 )
 
