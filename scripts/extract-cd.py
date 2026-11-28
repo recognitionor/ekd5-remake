@@ -2,8 +2,8 @@
 """원작 CD 이미지(CloneCD .ccd/.img)에서 음악 트랙을 꺼내 data/BGMnn.m4a 로 저장.
 데이터 트랙(ISO9660)에서 설치본에 없는 자료(MCALL09.. 등 .E5)를 data/ 에 넣고, 동영상 .AVI(Cinepak)는 ffmpeg 로 .mp4 로 바꿈.
 사용: python3 -I scripts/extract-cd.py <이미지.ccd> <data 폴더>
-트랙 번호 = 원작 op24 인자 + 2 (KOEICDA.DLL 로 CD 트랙 재생). macOS afconvert 로 AAC 변환."""
-import os, re, struct, subprocess, sys, tempfile
+트랙 번호 = 원작 op24 인자 + 2 (KOEICDA.DLL 로 CD 트랙 재생). macOS afconvert 또는 ffmpeg 로 AAC 변환."""
+import os, re, shutil, struct, subprocess, sys, tempfile
 
 ccd, out = sys.argv[1], sys.argv[2]
 img = os.path.splitext(ccd)[0] + ".img"
@@ -31,7 +31,10 @@ with open(img, "rb") as f:
             w.write(pcm)
             tmp = w.name
         dst = os.path.join(out, f"BGM{n:02}.m4a")
-        subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", tmp, dst], check=True)
+        if shutil.which("afconvert"):
+            subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", tmp, dst], check=True)
+        else:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst], check=True)
         os.unlink(tmp)
         print(dst, f"{len(pcm) / 176400:.0f}초")
 

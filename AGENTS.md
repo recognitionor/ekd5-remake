@@ -1,12 +1,17 @@
 # ekd5-remake — 삼국지 영걸전 조조전(1998, 코에이) Rust/WASM 리메이크
 
-원본: `~/Downloads/삼국지 조조전` (EKD5.EXE 분석). 원본 데이터·파생물은 커밋/공개 금지 (`data/`, `re/out` gitignore).
-배포: Cloudflare Pages (비밀번호 잠금 — 사이트 주소·비밀번호는 저장소 밖 LOCAL.md 에 보관) — `./scripts/deploy.sh`.
+원본: `~/Downloads/삼국지 조조전` (EKD5.EXE 분석). 원본 데이터·파생물은 커밋/공개 금지 (`data/`, `re/out`, `deploy/`, `LOCAL.md` gitignore).
+배포: Cloudflare Pages (비밀번호 잠금 — 사이트 주소·비밀번호는 저장소 밖/로컬 전용 `LOCAL.md` 에만 보관하며 커밋·문서·응답에 절대 노출 금지) — `./scripts/deploy.sh`.
+커밋: `git -c user.name=recognitionor -c user.email=32305874+recognitionor@users.noreply.github.com commit`
 
-## 자료 만들기
-- `ekd5 extract <설치 폴더> data` (E5/EEX/WAV + DLL 아이콘 → ICONS.BIN + EXE 튜토리얼 대사 → TUTOR.TXT)
-- 아이콘(PWA, 원작 제목 그림이라 data/ 에만): `ekd5 shots data <out> 40 40` 의 제목 화면을 `sips -c 345 345 --cropOffset 20 150` → `sips -z N N` 으로 data/icon-180·192·512.png
-- `python3 -I scripts/extract-cd.py <CD.ccd> data` (CD 음악 트랙 2~22 → BGMnn.m4a(afconvert), 설치본에 없는 MCALL09.. 등, AVI → mp4(ffmpeg))
+## 새 환경 세팅 및 자료 만들기
+- 새 컴퓨터 원클릭 복원: `./scripts/setup.sh` (Rust + `wasm32-unknown-unknown` 점검·설치 → CLI/WASM 빌드 → `scripts/pull-data.py` 로 기존 비공개 배포 서버에서 `data/` 전체 내려받기 또는 원작 디스크 추출 → `deploy/` 미들웨어·`wrangler.toml` 구성 → 구동 점검)
+- 로컬 개발 서버: `./scripts/dev.sh` (`web/ekd5_web.wasm` 빌드 후 `http://localhost:8080` 실행)
+- 원작 설치본에서 직접 추출할 때:
+  - `ekd5 extract <설치 폴더> data` (E5/EEX/WAV + DLL 아이콘 → ICONS.BIN + EXE 튜토리얼 대사·직업·지형 → TUTOR.TXT / JOBS.TXT / TERRAIN.TXT)
+  - 아이콘(PWA, 원작 제목 그림이라 data/ 에만): `ekd5 shots data <out> 40 40` 의 제목 화면을 `sips -c 345 345 --cropOffset 20 150` → `sips -z N N` 으로 data/icon-180·192·512.png (`setup.sh` 가 자동 처리)
+  - `python3 -I scripts/extract-cd.py <CD.ccd> data` (CD 음악 트랙 2~22 → BGMnn.m4a(afconvert 또는 ffmpeg), 설치본에 없는 MCALL09.. 등, AVI → mp4(ffmpeg))
+- (선택) 원작 `EKD5.EXE` Ghidra 디컴파일 덤프(`re/out/`) 재생성: `GHIDRA_INSTALL_DIR=/path/to/ghidra ./scripts/setup-re.sh "<EKD5.EXE 경로>"`
 
 ## 구조
 - `crates/ekd5`: ls12(Ls12 해제), palette(B,R,G 4비트), font(ALL_FONT.16P/ANKFONT.DAT), eex(컨테이너), vm(인자 해석·블록), officer(능력·레벨업·장비·장비 경험치·기본 장비), strategy(책략 표·공식), engine/{mod, story, battle, camp(본진·보물도감), equip(장비 화면 = 원작 대화상자 328 + 아이템 정보 167), sortie(출진 장수 선택 = 원작 대화상자 236, U_SELECT.E5), duel(일기토), fx(책략·맵 연출 MEFF/MCALL), icons(DLL 아이콘), tutor(관상가 노인·회차 기록), ui, screen, assets}

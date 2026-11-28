@@ -79,13 +79,65 @@
 
 ---
 
-## 직접 빌드하기
+## 다른 컴퓨터에서 바로 이어서 작업하기 (`git clone` 한 번으로 세팅)
+
+저작권 보호를 위해 원작 데이터(`data/`), 역공학 덤프(`re/out/`), 개인 배포 설정(`LOCAL.md`, `deploy/`)은 Git에 올라가지 않습니다. 대신 아래 **세 줄**만 실행하면 새 컴퓨터에서도 도구 점검, 빌드, 자료 복원, 배포 준비까지 한 번에 끝납니다.
+
+### 0. 새 컴퓨터 기본 준비물
+
+| 항목 | 용도 | 비고 |
+|---|---|---|
+| `git`, `python3` | 저장소 복제, 자료 동기화·로컬 서버 | macOS / Linux / Windows(WSL) 공통 |
+| [Rust (`rustup`)](https://rustup.rs/) | 엔진·CLI·WASM 컴파일 | 없어도 `./scripts/setup.sh` 실행 시 자동 설치 가능 |
+| Node.js (`npx`) | Cloudflare Pages 배포 (`wrangler`) | 배포할 때만 필요 (`npx wrangler login` 최초 1회) |
+| GitHub 인증 (`gh auth login` 또는 SSH/PAT) | `git push` | 코드 수정 후 원격 저장소 반영 시 필요 |
+
+### 1. 클론 및 자동 세팅
+
+```sh
+git clone https://github.com/recognitionor/ekd5-remake.git
+cd ekd5-remake
+./scripts/setup.sh
+```
+
+`./scripts/setup.sh` 가 자동으로 처리하는 일:
+1. `rustup` 및 `wasm32-unknown-unknown` 타깃 확인·설치
+2. 명령줄 도구(`target/release/ekd5`) 및 웹 엔진(`web/ekd5_web.wasm`) 빌드
+3. **`data/` 게임 자료 복원** (아래 두 가지 중 선택):
+   - **방법 1 — 내 비공개 배포 서버에서 바로 내려받기 (추천)**: 새 컴퓨터에 원작 CD나 설치본을 USB로 옮길 필요 없이, 기존에 배포해 둔 Cloudflare Pages 주소와 비밀번호만 입력하면 `scripts/pull-data.py` 가 모든 자료(E5·EEX·WAV·BGM·동영상·아이콘)를 내려받고 로컬 전용 `LOCAL.md` 와 `deploy/wrangler.toml` 까지 자동 생성합니다.
+   - **방법 2 — 원작 설치 폴더에서 직접 추출하기**: `./scripts/setup.sh --from-disk "<조조전 설치 폴더>" ["<CD 이미지.ccd>"]`
+4. `deploy/functions/_middleware.js` 잠금 미들웨어 배치 및 60틱 헤드리스 구동 점검
+
+### 2. 자주 쓰는 명령어 (실행 · 시험 · 배포)
+
+```sh
+# 1) 로컬 브라우저에서 바로 실행 (http://localhost:8080)
+./scripts/dev.sh
+
+# 2) 엔딩까지 자동 진행 회귀 시험 (코드 수정 후 검증용 — 끝에 "엔딩 0" 확인)
+EKD5_AUTOPLAY=1 EKD5_CHEAT=1 EKD5_OVERLAP=1 EKD5_AUTO=6 EKD5_PRESS="20:20" \
+  ./target/release/ekd5 shots data /tmp/ekd5_reg 480000 500000
+
+# 3) Cloudflare Pages 배포 (최초 1회만 `npx wrangler login` 로그인)
+./scripts/deploy.sh
+
+# 4) (선택) 원작 EKD5.EXE 함수 코드를 새로 역공학 대조해야 할 때 re/out/ 생성
+GHIDRA_INSTALL_DIR=/path/to/ghidra ./scripts/setup-re.sh "<EKD5.EXE 경로>"
+```
+
+### 3. AI 코딩 도구(Claude Code / Antigravity)로 이어서 개발하기
+
+저장소 루트에 [`CLAUDE.md`](CLAUDE.md)와 [`AGENTS.md`](AGENTS.md), [`docs/`](docs/README.md)가 포함되어 있습니다. 클론 및 `./scripts/setup.sh` 완료 후 프로젝트 폴더에서 `claude` 또는 `agy`를 실행하면, 지금까지 분석한 원작 함수 주소(`FUN_xxxxxxxx`), 데이터 형식, 회귀 시험 방법, 보안·커밋 규칙을 AI가 자동으로 읽고 곧바로 이어서 작업합니다.
+
+---
+
+## 원작에서 직접 빌드하기 (처음부터 구성할 때)
 
 ### 준비물
 - **원작 《삼국지 조조전》 설치본** (직접 가지고 있어야 합니다)
 - (선택) 원작 CD 이미지: CD 음악과 동영상용
 - [Rust](https://rustup.rs/) + WebAssembly 대상: `rustup target add wasm32-unknown-unknown`
-- (선택) CD 음악 변환: macOS `afconvert`, 동영상 변환: `ffmpeg`
+- (선택) CD 음악·동영상 변환: `ffmpeg` (macOS는 음악 변환에 내장 `afconvert` 사용)
 
 ### 1. 원작에서 자료 꺼내기
 ```sh
@@ -108,8 +160,7 @@ EKD5_AUTOPLAY=1 EKD5_CHEAT=1 EKD5_AUTO=6 EKD5_PRESS="20:20" \
 
 ### 3. 브라우저에서 하기
 ```sh
-./scripts/build-web.sh             # web/ekd5_web.wasm 빌드, web/data → ../data 링크
-python3 -m http.server -d web 8080 # http://localhost:8080
+./scripts/dev.sh                   # WASM 빌드 후 http://localhost:8080 실행
 ```
 같은 와이파이의 휴대폰에서 `http://<컴퓨터 IP>:8080` 으로 접속할 수도 있습니다.
 
@@ -132,7 +183,8 @@ crates/
 web/             index.html, ekd5.js(입력·소리·저장), install.js(설치 안내), PWA 매니페스트
 re/              역공학 도구: Ghidra 스크립트, Python 시제품·PE 리소스/문자열 읽기 (덤프 결과는 미포함)
 docs/            기술 문서 (전 과정 정리)
-scripts/         웹 빌드, 배포, CD 자료 꺼내기
+scripts/         초기 세팅(setup.sh), 자료 동기화(pull-data.py), 로컬 서버(dev.sh), 웹 빌드·배포, CD·역공학 추출
+CLAUDE.md        AI 코딩 도구 진입 지침 (AGENTS.md 자동 참조 및 보안·배포·커밋 규칙)
 AGENTS.md        개발 노트: 원작 함수 ↔ 구현 대응, 형식 메모, 근사·미구현 목록
 ```
 
