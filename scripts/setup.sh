@@ -2,7 +2,8 @@
 # 새 컴퓨터에서 git clone 직후 개발·실행·배포 환경을 한 번에 준비하는 스크립트.
 #
 # 사용법:
-#   ./scripts/setup.sh                                   # 비공개 Git(ekd5-private)에서 re/out + data 자동 복원 (실패 시 서버/디스크 선택)
+#   ./scripts/setup.sh                                   # 비공개 Git(ekd5-private)에서 re/out + data + 순정폴더(orig) 자동 복원
+#   ./scripts/setup.sh --with-cd                         # 위 항목 + 원작 CD 통 이미지(orig-cd/조조전.img 등)까지 복원
 #   ./scripts/setup.sh --from-git                        # 비공개 Git(recognitionor/ekd5-private)에서 강제 복원
 #   ./scripts/setup.sh --from-server                     # 배포된 비공개 Pages에서 data/ 자동 복원
 #   ./scripts/setup.sh --from-disk "<설치 폴더>" [CD.ccd] # 원작 설치 폴더(+선택 CD)에서 직접 추출
@@ -11,12 +12,17 @@ set -e
 cd "$(dirname "$0")/.."
 
 MODE="auto"
+WITH_CD=0
 DISK_DIR=""
 CD_FILE=""
 PRIV_REPO="${EKD5_PRIVATE_REPO:-https://github.com/recognitionor/ekd5-private.git}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --with-cd)
+      WITH_CD=1
+      shift
+      ;;
     --from-git)
       MODE="git"
       shift
@@ -43,7 +49,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -135,6 +141,11 @@ pull_from_private_git() {
     cp -R "$TMP_PRIV/repo/data/." data/
     echo "  ✓ data/ 원작 게임 자료 복원 완료"
   fi
+  if [ -d "$TMP_PRIV/repo/orig" ]; then
+    mkdir -p orig
+    cp -R "$TMP_PRIV/repo/orig/." orig/
+    echo "  ✓ orig/ 순정 설치 폴더(EKD5.EXE 등) 복원 완료"
+  fi
   if [ -f "$TMP_PRIV/repo/deploy/wrangler.toml" ] && [ ! -f deploy/wrangler.toml ]; then
     mkdir -p deploy
     cp "$TMP_PRIV/repo/deploy/wrangler.toml" deploy/wrangler.toml
@@ -142,6 +153,19 @@ pull_from_private_git() {
   fi
   rm -rf "$TMP_PRIV"
   return 0
+}
+
+pull_cd_from_private_git() {
+  TMP_CD=$(mktemp -d)
+  echo "  → 비공개 저장소(cd-backup 브랜치)에서 원작 CD 이미지 내려받는 중..."
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    gh repo clone recognitionor/ekd5-private "$TMP_CD/cd" -- --depth 1 -b cd-backup
+  else
+    git clone --depth 1 -b cd-backup "$PRIV_REPO" "$TMP_CD/cd"
+  fi
+  mkdir -p orig-cd
+  "$TMP_CD/cd/restore.sh" "$(pwd)/orig-cd"
+  rm -rf "$TMP_CD"
 }
 
 if [ "$MODE" = "skip" ]; then
@@ -156,8 +180,8 @@ elif [ "$MODE" = "disk" ]; then
     python3 -I scripts/extract-cd.py "$CD_FILE" data
   fi
 else
-  if [ -f data/DATA.E5 ] && [ -f re/out/decompiled.c ]; then
-    echo "  ✓ data/ 와 re/out/ 이 이미 모두 준비되어 있습니다."
+  if [ -f data/DATA.E5 ] && [ -f re/out/decompiled.c ] && [ -f "orig/삼국지 조조전/EKD5.EXE" ]; then
+    echo "  ✓ data/, re/out/, orig/ 가 이미 모두 준비되어 있습니다."
   elif pull_from_private_git; then
     :
   elif [ -f data/DATA.E5 ]; then
@@ -192,6 +216,10 @@ else
   else
     echo "  ! 비대화형 실행이며 자료가 없습니다. gh auth login 후 ./scripts/setup.sh 를 다시 실행하세요."
   fi
+fi
+
+if [ "$WITH_CD" = "1" ]; then
+  pull_cd_from_private_git
 fi
 
 # PWA 아이콘이 없을 때(디스크 직접 추출 등) 제목 화면에서 자동 생성 (macOS sips 지원 시)

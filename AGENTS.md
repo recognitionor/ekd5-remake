@@ -1,11 +1,11 @@
 # ekd5-remake — 삼국지 영걸전 조조전(1998, 코에이) Rust/WASM 리메이크
 
-원본: `~/Downloads/삼국지 조조전` (EKD5.EXE 분석). 원본 데이터·파생물은 커밋/공개 금지 (`data/`, `re/out`, `deploy/`, `LOCAL.md` gitignore).
+원본: `orig/삼국지 조조전` (`EKD5.EXE` 분석). 원본 데이터·파생물은 공개 저장소 커밋 금지 (`data/`, `re/out/`, `orig/`, `orig-cd/`, `deploy/`, `LOCAL.md` gitignore — 모두 비공개 `recognitionor/ekd5-private` 에 백업됨).
 배포: Cloudflare Pages (비밀번호 잠금 — 사이트 주소·비밀번호는 저장소 밖/로컬 전용 `LOCAL.md` 에만 보관하며 커밋·문서·응답에 절대 노출 금지) — `./scripts/deploy.sh`.
 커밋: `git -c user.name=recognitionor -c user.email=32305874+recognitionor@users.noreply.github.com commit`
 
 ## 새 환경 세팅 및 자료 만들기
-- 새 컴퓨터 원클릭 복원: `./scripts/setup.sh` (Rust + `wasm32-unknown-unknown` 점검·설치 → CLI/WASM 빌드 → 비공개 Git `recognitionor/ekd5-private` 에서 `re/out/`·`data/`·`deploy/wrangler.toml` 무인 자동 복원 [실패 시 `scripts/pull-data.py` 또는 원작 디스크 추출] → `deploy/` 미들웨어 구성 → 구동 점검)
+- 새 컴퓨터 원클릭 복원: `./scripts/setup.sh` (Rust + `wasm32-unknown-unknown` 점검·설치 → CLI/WASM 빌드 → 비공개 Git `recognitionor/ekd5-private` 에서 `re/out/`·`data/`·`orig/삼국지 조조전/`(`EKD5.EXE` 등 순정 전체)·`deploy/wrangler.toml` 무인 자동 복원 → 구동 점검; 원작 CD 통 이미지 `조조전.img` 도 필요하면 `./scripts/setup.sh --with-cd`)
 - 로컬 개발 서버: `./scripts/dev.sh` (`web/ekd5_web.wasm` 빌드 후 `http://localhost:8080` 실행)
 - 원작 설치본에서 직접 추출할 때:
   - `ekd5 extract <설치 폴더> data` (E5/EEX/WAV + DLL 아이콘 → ICONS.BIN + EXE 튜토리얼 대사·직업·지형 → TUTOR.TXT / JOBS.TXT / TERRAIN.TXT)
