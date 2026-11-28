@@ -66,7 +66,11 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 echo "  ✓ python3: $(python3 --version 2>&1)"
 
-. "$HOME/.cargo/env" 2>/dev/null || true
+if [ -f "$HOME/.cargo/env" ]; then
+  . "$HOME/.cargo/env"
+else
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 if ! command -v cargo >/dev/null 2>&1; then
   echo "  ! Rust (cargo/rustup) 가 설치되어 있지 않습니다."
   if [ "${EKD5_AUTO_INSTALL:-0}" = "1" ]; then
@@ -80,7 +84,11 @@ if ! command -v cargo >/dev/null 2>&1; then
   case "${INSTALL_RUST:-y}" in
     y|Y|"")
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-      . "$HOME/.cargo/env"
+      if [ -f "$HOME/.cargo/env" ]; then
+        . "$HOME/.cargo/env"
+      else
+        export PATH="$HOME/.cargo/bin:$PATH"
+      fi
       ;;
     *)
       echo "https://rustup.rs 에서 Rust 설치 후 다시 실행해 주세요." >&2
@@ -99,7 +107,9 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 if [ -s "$HOME/.nvm/nvm.sh" ]; then
-  . "$HOME/.nvm/nvm.sh" 2>/dev/null || true
+  set +e
+  . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+  set -e
 fi
 if command -v wrangler >/dev/null 2>&1; then
   echo "  ✓ wrangler: $(wrangler --version 2>&1 | head -n 1)"
@@ -119,12 +129,18 @@ echo "=== [3/4] 역공학 산출물(re/out)·게임 자료(data/)·배포 설정
 
 pull_from_private_git() {
   TMP_PRIV=$(mktemp -d)
-  echo "  → 비공개 저장소($PRIV_REPO)에서 re/out 및 data/ 가져오는 중..."
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    CLONE_OK=0
-    gh repo clone recognitionor/ekd5-private "$TMP_PRIV/repo" -- --depth 1 && CLONE_OK=1 || true
-  else
-    CLONE_OK=0
+  echo "  → 비공개 저장소($PRIV_REPO)에서 re/out·data·순정폴더 가져오는 중..."
+  CLONE_OK=0
+  if command -v gh >/dev/null 2>&1; then
+    if ! gh auth status >/dev/null 2>&1 && [ -t 0 ]; then
+      echo "  ! GitHub CLI 로그인이 필요합니다. 브라우저 로그인 창을 엽니다..."
+      gh auth login -p https -w || true
+    fi
+    if gh auth status >/dev/null 2>&1; then
+      gh repo clone recognitionor/ekd5-private "$TMP_PRIV/repo" -- --depth 1 && CLONE_OK=1 || true
+    fi
+  fi
+  if [ "$CLONE_OK" != "1" ]; then
     git clone --depth 1 "$PRIV_REPO" "$TMP_PRIV/repo" && CLONE_OK=1 || true
   fi
   if [ "$CLONE_OK" != "1" ]; then

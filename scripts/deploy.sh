@@ -2,9 +2,15 @@
 # Cloudflare Pages 배포 (비밀번호 잠금 — 원본 데이터 포함이므로 공개 금지)
 set -e
 cd "$(dirname "$0")/.."
-. "$HOME/.cargo/env" 2>/dev/null || true
+if [ -f "$HOME/.cargo/env" ]; then
+  . "$HOME/.cargo/env"
+else
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 if [ -s "$HOME/.nvm/nvm.sh" ]; then
-  . "$HOME/.nvm/nvm.sh" 2>/dev/null || true
+  set +e
+  . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+  set -e
 fi
 
 if [ ! -f data/DATA.E5 ]; then
