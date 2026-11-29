@@ -1,6 +1,8 @@
 // ekd5 웹 글루: WASM 엔진 구동, 입력, 파일 받기, 소리.
 (async () => {
   const DATA = "data/";
+  const BUILD_VER = "dev";
+  const VER_Q = BUILD_VER === "dev" ? "" : "?v=" + BUILD_VER;
   const TICK_MS = 1000 / 30;
   const KEY = { DECIDE: 0x20, CANCEL: 0x40, UP: 0x1000, RIGHT: 0x2000, DOWN: 0x4000, LEFT: 0x8000 };
   const KEYMAP = {
@@ -105,7 +107,7 @@
   }
   const setStatus = (t) => { status.textContent = t; };
 
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("ekd5_web.wasm"), {});
+  const { instance } = await WebAssembly.instantiateStreaming(fetch("ekd5_web.wasm" + VER_Q), {});
   const w = instance.exports;
   // 난수 씨앗 (원작은 전투마다 시각으로 정함)
   w.seed(((Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0) || 1);
@@ -155,7 +157,7 @@
       return;
     }
     try {
-      const r = await fetch(DATA + name);
+      const r = await fetch(DATA + name + VER_Q);
       if (!r.ok) throw new Error(r.status);
       const b = new Uint8Array(await r.arrayBuffer());
       const p = putBytes(b);
@@ -435,7 +437,6 @@
   // 배포 때 version.txt 가 바뀌고, 같은 번호가 BUILD_VER 로 이 파일에도 새겨짐 (scripts/deploy.sh).
   // 켤 때 한 번: 서버 번호와 다르면 (옛 화면이 남아 있음) 바로 새로고침 — 아직 게임을 시작하기 전이라 안전. 한 번만 시도.
   // 그 뒤 10분마다·앱으로 돌아올 때: 바뀌었으면 단추를 띄움 (누를 때만 새로고침 — 하던 게임은 먼저 저장)
-  const BUILD_VER = "dev";
   const updBtn = document.getElementById("update");
   let myVer = BUILD_VER === "dev" ? null : BUILD_VER;
   async function checkVer(first) {
