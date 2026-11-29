@@ -386,8 +386,8 @@ pub struct Battle {
     pub anim_tick: u32,
     /// 다음에 보여줄 창들 (책략이 여럿을 맞힐 때)
     dmg_queue: VecDeque<DmgWin>,
-    /// 책략 연출 중 대상 칸에 남는 숫자 (부대, 양) — 원작 FUN_0042459c → FUN_00451ad1
-    cast_nums: Vec<(usize, i32)>,
+    /// 책략 연출 중 대상 칸에 남는 숫자 (부대, 양, MP면 true) — 원작 FUN_0042459c → FUN_00451ad1
+    cast_nums: Vec<(usize, i32, bool)>,
     /// 차례로 재생할 상태 변화 연출 (MEFF 번호, 중심) — 원작 FUN_0045ca55 → FUN_0044080f
     pub fx_queue: VecDeque<(u8, Vec<(i32, i32)>, Option<FxEffect>)>,
     /// 턴 시작 때 한 장수씩 화면을 맞춰 보여 줄 독·지형·아이템 회복 및 경험치 순서 (원작 FUN_0044ffb8 / FUN_0043eeed)
@@ -1947,6 +1947,7 @@ impl Battle {
     /// 책략 연출. 끝나면 true (원작 FUN_004021bc: 연출을 단계마다 그리고, 표지 1 단계에서 효과)
     pub fn cast_step(&mut self, u: usize, sid: u8, cell: (i32, i32), t: u32) -> bool {
         if t == 0 {
+            self.popup = None;
             self.units[u].pose = Some(6);
             self.cast_fx = self.strat_area_cells(u, sid, cell);
             let name = self.strat(sid).map(|s| s.name.clone()).unwrap_or_default();
@@ -2006,6 +2007,7 @@ impl Battle {
                     if !self.cast_applied {
                         self.cast_apply(u, sid, cell);
                     }
+                    self.cast_nums.clear();
                     self.cast_end = Some(t);
                 } else {
                     self.fx = Some(f);
@@ -2024,6 +2026,7 @@ impl Battle {
                     self.fx_req = Some(n);
                     return false;
                 }
+                self.cast_nums.clear();
                 self.cast_end = Some(t);
             }
         }
@@ -2065,6 +2068,7 @@ impl Battle {
         self.last_actor = Some(u);
         let before: Vec<(i32, i32)> = self.units.iter().map(|x| (x.hp, x.mp)).collect();
         let (ex0, lv0) = (self.units[u].off.exp, self.units[u].off.level);
+        let (wex0, wlv0) = (self.units[u].off.gear_exp[0].min(100) as i32, self.units[u].off.weapon.map(|w| w.1));
         let cost = self.strat_mp(u, sid).min(self.units[u].mp);
         let res = self.apply_strategy(u, sid, cell);
         self.cast_log.push(format!("@  결과 {} (날씨 {})", res.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(", "), WEATHER_NAME[self.weather() as usize]));
@@ -2073,7 +2077,7 @@ impl Battle {
         // 시전자가 대상이면 (명상·자기 회복) MP 소모를 빼고 바뀐 값을 창으로
         let mut before = before;
         before[u].1 -= cost;
-        // 맞는 순간 대상 칸에 양 (HP 변화, 없으면 MP 변화; 유혹·첩보 흡수분은 대상 피해 뒤에 창으로 표시)
+        // 맞는 순간 대상 칸에 양 (HP 변화, 없으면 MP 변화; 유혹·첩보 흡수분은 대상 피해 뒤에 창으로 표시 — 원작 FUN_0042459c → FUN_00451ad1)
         self.cast_nums = (0..self.units.len())
             .filter_map(|i| {
                 if i == u && matches!(sid, 0x14 | 0x16) {
@@ -2081,8 +2085,13 @@ impl Battle {
                 }
                 let b = before.get(i)?;
                 let (dh, dm) = (self.units[i].hp.max(0) - b.0.max(0), self.units[i].mp - b.1);
-                let v = if dh != 0 { dh } else { dm };
-                (v != 0).then_some((i, v.abs()))
+                if dh != 0 {
+                    Some((i, dh.abs(), false))
+                } else if dm != 0 {
+                    Some((i, dm.abs(), true))
+                } else {
+                    None
+                }
             })
             .collect();
         // 값이 바뀐 대상 부대마다 창 (원작 FUN_00424b40: 대상마다 피해 창 → 콩주머니 자동 사용)
@@ -2098,36 +2107,46 @@ impl Battle {
             w.after_bean = bean;
             self.dmg_queue.push_back(w);
         }
-        // 시전자 창 (원작 FUN_004255a5 → FUN_00452964): 유혹·첩보·명상·자기 회복 등으로 HP/MP 가 바뀌었거나 조조군 경험치가 올랐을 때 대상 창들 다음에 한 번에 표시
+        // 시전자 창 (원작 FUN_004255a5 → FUN_00452964): 유혹·첩보·명상·자기 회복 등으로 HP/MP 가 바뀌었거나
+        // 조조군 경험치(무기 경험치 포함)가 올랐을 때 대상 창들 다음에 한 창으로 한 번만 표시
+        let wex1 = if self.units[u].off.weapon.map(|w| w.1) > wlv0 || self.units[u].off.gear_exp[0] == 0xFF {
+            100
+        } else {
+            self.units[u].off.gear_exp[0].min(100) as i32
+        };
         let caster_changed = before.get(u).is_some_and(|b| *b != (self.units[u].hp, self.units[u].mp));
-        let caster_exp = self.units[u].side == Side::Player && (self.units[u].off.exp, self.units[u].off.level) != (ex0, lv0);
+        let lv_exp_up = (self.units[u].off.exp, self.units[u].off.level) != (ex0, lv0);
+        let caster_exp = self.units[u].side == Side::Player && (lv_exp_up || wex1 != wex0);
         let caster_win = (caster_changed || caster_exp).then(|| {
             let hp_u = self.units[u].hp.max(0);
             let mp_u = self.units[u].mp;
             let bean = if self.units[u].hp < before[u].0 && self.units[u].hp > 0 && sid != 62 { self.trigger_bean(u) } else { None };
             let un = &self.units[u];
-            let ex_pair = if caster_exp {
-                let to = if un.off.level > lv0 { 100 } else { un.off.exp.min(100) as i32 };
+            let ex_pair = if caster_exp && lv_exp_up {
+                let to = if un.off.level > lv0 || un.off.exp == 0xFF { 100 } else { un.off.exp.min(100) as i32 };
                 (ex0.min(100) as i32, to)
             } else {
                 let ex = un.off.exp.min(100) as i32;
                 (ex, ex)
             };
             let mut w = self.make_dmg_win(u, (before[u].0, hp_u), (before[u].1, mp_u), ex_pair);
+            w.wex = (wex0, wex1);
             w.after_bean = bean;
             w
         });
+        self.dmg_queue.extend(caster_win);
+        // 숫자는 이미 칸 위에 떴으므로 (cast_nums) 효과 없음·빗나감 같은 글만 띄움
+        let is_num_txt = |t: &str| {
+            t.is_empty() || t.starts_with('+') || t.starts_with('-') || t.starts_with("MP") || t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        };
         if !changed.is_empty() || caster_changed {
-            self.dmg_queue.extend(caster_win);
             // 창은 연출이 끝난 뒤 (원작: 연출 → FUN_00452964)
-            // 효과 없음·빗나감 같은 글은 그대로 띄움
-            if let Some(((x, y), txt)) = res.iter().find(|(_, t)| !t.starts_with('-') && !t.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+            if let Some(((x, y), txt)) = res.iter().find(|(_, t)| !is_num_txt(t)) {
                 self.popup = Some((x * CELL + 4 - self.cam.0, y * CELL - 8 - self.cam.1, txt.clone(), 30));
             }
             return;
         }
-        self.dmg_queue.extend(caster_win);
-        if let Some(((x, y), txt)) = res.first() {
+        if let Some(((x, y), txt)) = res.iter().find(|(_, t)| !is_num_txt(t)) {
             self.popup = Some((x * CELL + 4 - self.cam.0, y * CELL - 8 - self.cam.1, txt.clone(), 30));
         }
     }
@@ -2302,7 +2321,6 @@ impl Battle {
                     let ex = self.units[i].off.exp.min(100) as i32;
                     let mut w = self.make_dmg_win(i, (hp0, hp0 - d), (mp, mp), (ex, ex));
                     w.slow = true;
-                    w.note = Some(format!("독 -{d}"));
                     self.dmg_win = Some(w);
                     self.turn_hold = if self.cheat { 6 } else if side == Side::Enemy { 36 } else { 54 };
                     return true;
@@ -2388,22 +2406,6 @@ impl Battle {
                     let ex1 = if un.off.level > lv0 || un.off.exp == 0xFF { 100 } else { un.off.exp as i32 };
                     let wex1 = if un.off.weapon.map(|w| w.1) > wlv0 || un.off.gear_exp[0] == 0xFF { 100 } else { un.off.gear_exp[0] as i32 };
                     let aex1 = if un.off.armor.map(|a| a.1) > alv0 || un.off.gear_exp[1] == 0xFF { 100 } else { un.off.gear_exp[1] as i32 };
-                    let mut parts = Vec::new();
-                    if heal > 0 {
-                        parts.push(format!("HP+{heal}"));
-                    }
-                    if mp_add > 0 {
-                        parts.push(format!("MP+{mp_add}"));
-                    }
-                    if exp_gain > 0 {
-                        parts.push(format!("EXP+{exp_gain}"));
-                    }
-                    if wexp_gain > 0 {
-                        parts.push(format!("무기EXP+{wexp_gain}"));
-                    }
-                    if aexp_gain > 0 {
-                        parts.push(format!("방어구EXP+{aexp_gain}"));
-                    }
                     self.dmg_win = Some(DmgWin {
                         u: i,
                         hp: (hp0, un.hp),
@@ -2413,7 +2415,7 @@ impl Battle {
                         aex: (aex0, aex1),
                         t: 0,
                         slow: true,
-                        note: Some(parts.join(" ")),
+                        note: None,
                         after_bean: None,
                     });
                     self.turn_hold = if self.cheat { 6 } else if side == Side::Enemy { 36 } else { 54 };
@@ -2736,7 +2738,6 @@ impl Battle {
             let ex = self.units[u].off.exp.min(100) as i32;
             let mut w = self.make_dmg_win(u, (hp0, hp1), (mp, mp), (ex, ex));
             w.slow = true;
-            w.note = Some(format!("콩 HP+{}", hp1 - hp0));
             self.dmg_win = Some(w);
         }
         if t >= 47 + 40 {
@@ -5175,7 +5176,7 @@ impl Battle {
             Phase::Selected { unit, .. } | Phase::Peek { unit, .. } | Phase::Menu { unit, .. } | Phase::Targeting { unit, .. } | Phase::Moving { unit, .. } | Phase::StratList { unit, .. } | Phase::StratTarget { unit, .. } | Phase::ToolList { unit, .. } | Phase::ToolTarget { unit, .. } => Some(*unit),
             _ => None,
         };
-        if let Some(u) = sel.or(self.info_unit.map(|x| x.0)) {
+        if let Some(u) = sel.or(self.info_unit.filter(|_| matches!(self.phase, Phase::PlayerIdle) && self.dmg_win.is_none()).map(|x| x.0)) {
             self.draw_unit_box(scr, f, u);
         }
         if let Some((u, t)) = self.info_unit {
@@ -5260,13 +5261,12 @@ impl Battle {
         if let Some(f) = &self.fx {
             f.render(scr, self.cam);
         }
-        // 책략 숫자 (원작: 대상 칸 왼쪽 위, 글자색 0x12·바탕 0x18, 연출이 끝날 때까지)
-        for &(i, v) in &self.cast_nums {
+        // 책략 숫자 (원작 FUN_0042459c → FUN_00451ad1: 전각 외곽선 숫자, HP 0x12·MP 0x45·테두리 0x18, 연출이 끝날 때까지)
+        for &(i, v, mp) in &self.cast_nums {
             let un = &self.units[i];
+            let s: String = v.to_string().chars().map(|c| char::from_u32(0xFF10 + c.to_digit(10).unwrap_or(0)).unwrap_or(c)).collect();
             let (x, y) = (un.x * CELL - self.cam.0, un.y * CELL - self.cam.1);
-            let t = v.to_string();
-            scr.fill(x, y, t.len() as i32 * 8 + 2, 17, 0x18);
-            draw_text(scr, f, x + 1, y + 1, &t, 0x12);
+            story::draw_text_outlined(scr, f, x, y, &s, if mp { 0x45 } else { 0x12 }, 0x18);
         }
         // 전체 지도 (원작 FUN_0044c8e8: 축소 그림 + 부대 4×4 점 — 조조군 0x2A, 우군 0xAD, 적 0xAC — + 보이는 범위)
         if let (Some(m), Some((x, y, w, h))) = (&self.minimap, self.minimap_rect()) {
