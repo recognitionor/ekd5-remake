@@ -421,6 +421,7 @@ impl Duel {
             self.steps.push_back(Step::Win(Win::ClearDialog(s)));
             return;
         }
+        let lines = super::story::wrap_lines(&lines, 288);
         let w = [5, 12, 20][self.speed.min(2) as usize] * 2;
         for page in lines.chunks(3) {
             self.steps.push_back(Step::Win(Win::Dialog(s, page.to_vec())));

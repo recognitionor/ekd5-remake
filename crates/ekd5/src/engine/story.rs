@@ -247,7 +247,24 @@ impl Story {
         }
     }
 
+    pub fn show_narration(&mut self, lines: Vec<String>) {
+        let wrapped = wrap_lines(&lines, 320);
+        self.pages = wrapped
+            .chunks(6)
+            .map(|c| Page { person: None, face: None, name: String::new(), lines: c.to_vec() })
+            .collect();
+        if self.pages.is_empty() {
+            self.pages.push(Page { person: None, face: None, name: String::new(), lines: Vec::new() });
+        }
+        self.faces.clear();
+        self.page_cells.clear();
+        self.face = None;
+        self.page = 0;
+        self.narration = true;
+    }
+
     pub fn show_dialog<A: Assets>(&mut self, packs: &mut Packs, assets: &mut A, pages: Vec<Page>) -> Result<(), Pending> {
+        let pages = wrap_dialog_pages(pages, self.narration);
         // 얼굴 미리 받기
         for p in &pages {
             if let Some(f) = p.face {
@@ -315,9 +332,9 @@ impl Story {
         if inp.pressed & super::key::UP != 0 {
             self.choice_sel = (self.choice_sel + n - 1) % n;
         }
-        let (x0, y0) = Self::choice_box(n);
+        let (x0, y0, w) = self.choice_box();
         if let Some((mx, my)) = inp.mouse {
-            if mx >= x0 && mx < x0 + 360 && my >= y0 + 12 && my < y0 + 12 + n as i32 * 24 {
+            if mx >= x0 && mx < x0 + w && my >= y0 + 12 && my < y0 + 12 + n as i32 * 24 {
                 self.choice_sel = ((my - y0 - 12) / 24) as usize;
             }
         }
@@ -327,8 +344,11 @@ impl Story {
         None
     }
 
-    fn choice_box(n: usize) -> (i32, i32) {
-        (140, 200 - n as i32 * 12)
+    fn choice_box(&self) -> (i32, i32, i32) {
+        let n = self.choices.len();
+        let max_c = self.choices.iter().enumerate().map(|(i, c)| text_width(&format!("{}. {c}", i + 1))).max().unwrap_or(0);
+        let w = (max_c + 32).clamp(360, 608);
+        (320 - w / 2, 200 - n as i32 * 12, w)
     }
 
     pub fn screen_pos(&self, x: f32, y: f32) -> (i32, i32) {
@@ -378,9 +398,10 @@ impl Story {
             }
             if !self.caption.is_empty() {
                 let h = self.caption.len() as i32 * 18 + 12;
-                frame_box(scr, 40, 436 - h, 560, h);
+                let cy = (436 - h).max(44);
+                frame_box(scr, 40, cy, 560, h);
                 for (i, l) in self.caption.iter().enumerate() {
-                    draw_text(scr, f, 56, 442 - h + i as i32 * 18, l, TEXT);
+                    draw_text(scr, f, 56, cy + 6 + i as i32 * 18, l, TEXT);
                 }
             }
             if self.title_timer > 0 {
@@ -405,7 +426,7 @@ impl Story {
                     let h = 144;
                     frame_box(scr, 144, 240 - h / 2, 352, h);
                     for (i, l) in p.lines.iter().enumerate() {
-                        draw_text(scr, f, 168, 240 - h / 2 + 16 + i as i32 * 20, l, TEXT);
+                        draw_text(scr, f, 160, 240 - h / 2 + 16 + i as i32 * 20, l, TEXT);
                     }
                 } else {
                     self.draw_window(scr, f, p, tick);
@@ -413,12 +434,12 @@ impl Story {
             }
             if !self.choices.is_empty() {
                 let n = self.choices.len();
-                let (x0, y0) = Self::choice_box(n);
-                frame_box(scr, x0, y0, 360, n as i32 * 24 + 24);
+                let (x0, y0, w) = self.choice_box();
+                frame_box(scr, x0, y0, w, n as i32 * 24 + 24);
                 for (i, c) in self.choices.iter().enumerate() {
                     let y = y0 + 12 + i as i32 * 24;
                     if i == self.choice_sel {
-                        scr.fill(x0 + 8, y, 344, 22, 24);
+                        scr.fill(x0 + 8, y, w - 16, 22, 24);
                     }
                     draw_text(scr, f, x0 + 16, y + 3, &format!("{}. {c}", i + 1), TEXT);
                 }
@@ -482,12 +503,19 @@ impl Story {
             }
         }
         frame_box(scr, x, y, 448, 96);
-        let (fx, tx) = if self.left { (x + 8, x + 0x70) } else { (x + 0x178, x + 0x20) };
+        let has_face = self.face.is_some() || p.face.is_some();
+        let (fx, tx) = if !has_face {
+            (x + 8, x + 0x18)
+        } else if self.left {
+            (x + 8, x + 0x70)
+        } else {
+            (x + 0x178, x + 0x20)
+        };
         if let Some(face) = &self.face {
             scr.blit(face, fx, y + 8, None);
         }
         draw_text(scr, f, tx - 0x10, y + 6, &p.name, NAME);
-        for (i, l) in p.lines.iter().enumerate() {
+        for (i, l) in p.lines.iter().take(4).enumerate() {
             draw_text(scr, f, tx, y + 0x1A + i as i32 * 16, l, TEXT);
         }
         // 다음 표시
@@ -567,15 +595,148 @@ pub fn draw_text_big(scr: &mut Screen, f: &Font, x: i32, y: i32, s: &str, k: i32
     }
 }
 
+fn char_width(c: char) -> i32 {
+    match c {
+        '−' | '\n' | '\r' | '\t' => 8,
+        c if c.is_ascii() => 8,
+        _ => 16,
+    }
+}
+
 /// 글자 폭 (영숫자 8, 전각·한글 16)
 pub fn text_width(s: &str) -> i32 {
-    s.chars()
-        .map(|c| match c {
-            '−' | '\n' | '\r' | '\t' => 8,
-            c if c.is_ascii() => 8,
-            _ => 16,
-        })
-        .sum()
+    s.chars().map(char_width).sum()
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '。' | '，' | '！' | '？' | '…' | '』' | '」' | '】' | '〉' | '》')
+}
+
+fn ends_sentence(s: &str) -> bool {
+    s.trim_end()
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '…' | '~' | ':' | ')' | '"' | '\'' | '』' | '」' | '】'))
+}
+
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sp = false;
+    for c in s.trim().chars() {
+        let sp = c == ' ' || c == '\u{3000}';
+        if sp {
+            if !prev_sp {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+        prev_sp = sp;
+    }
+    out
+}
+
+/// 대화·해설·자막 줄바꿈: 이미 모든 줄이 max_w 이하면 원문 줄바꿈을 그대로 유지하고,
+/// 넘치는 줄이 있을 때만 어절(공백)·문장부호 금칙에 맞춰 max_w 안으로 자동 줄바꿈
+pub fn wrap_lines(lines: &[String], max_w: i32) -> Vec<String> {
+    if lines.iter().all(|l| text_width(l) <= max_w) {
+        return lines.to_vec();
+    }
+    let mut paras: Vec<String> = Vec::new();
+    let mut join_next = false;
+    for raw in lines {
+        let clean = collapse_spaces(raw);
+        if clean.is_empty() {
+            join_next = false;
+            continue;
+        }
+        let was_long = text_width(raw) > max_w;
+        if join_next {
+            if let Some(last) = paras.last_mut() {
+                last.push(' ');
+                last.push_str(&clean);
+            }
+        } else {
+            paras.push(clean);
+        }
+        join_next = was_long && !ends_sentence(raw);
+    }
+
+    let mut out = Vec::new();
+    for para in paras {
+        if text_width(&para) <= max_w {
+            out.push(para);
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0;
+        for ch in para.chars() {
+            if cur.is_empty() && ch == ' ' {
+                continue;
+            }
+            let cw = char_width(ch);
+            if cur_w + cw > max_w && !cur.is_empty() {
+                if ch == ' ' {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                    continue;
+                }
+                let sp_split = cur.rfind(' ').filter(|&idx| text_width(&cur[..idx]) >= max_w / 3);
+                if let Some(idx) = sp_split {
+                    let head = cur[..idx].trim_end().to_string();
+                    let tail = cur[idx + 1..].trim_start().to_string();
+                    out.push(head);
+                    cur = tail;
+                    cur.push(ch);
+                    cur_w = text_width(&cur);
+                } else if is_closing_punct(ch) && cur.chars().count() >= 2 {
+                    let prev = cur.pop().unwrap();
+                    out.push(std::mem::take(&mut cur));
+                    cur.push(prev);
+                    cur.push(ch);
+                    cur_w = text_width(&cur);
+                } else {
+                    out.push(std::mem::take(&mut cur));
+                    cur.push(ch);
+                    cur_w = cw;
+                }
+            } else {
+                cur.push(ch);
+                cur_w += cw;
+            }
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim_end().to_string());
+        }
+    }
+    out
+}
+
+pub fn wrap_dialog_pages(pages: Vec<Page>, narration: bool) -> Vec<Page> {
+    let mut out = Vec::with_capacity(pages.len());
+    for p in pages {
+        let (max_w, max_lines) = if narration {
+            (320, 6)
+        } else if p.face.is_some() || p.person.is_some() {
+            (320, 4)
+        } else {
+            (384, 4)
+        };
+        let wrapped = wrap_lines(&p.lines, max_w);
+        if wrapped.is_empty() {
+            out.push(p);
+        } else {
+            for chunk in wrapped.chunks(max_lines) {
+                out.push(Page {
+                    person: p.person,
+                    face: p.face,
+                    name: p.name.clone(),
+                    lines: chunk.to_vec(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn draw_text_fx(scr: &mut Screen, f: &Font, x: i32, y: i32, s: &str, col: u8, fx: Option<(u8, u8)>) {

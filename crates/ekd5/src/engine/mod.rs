@@ -694,9 +694,7 @@ impl<A: Assets> Engine<A> {
     /// 알림 창 (원작 FUN_00431c4c(2): 누르면 닫힘)
     fn notice(&mut self, msg: String) {
         if let Some(st) = self.ui() {
-            st.pages = vec![story::Page { person: None, face: None, name: String::new(), lines: vec![msg] }];
-            st.page = 0;
-            st.narration = true;
+            st.show_narration(vec![msg]);
             self.wait = Wait::Dialog;
         }
     }
@@ -1649,9 +1647,7 @@ impl<A: Assets> Engine<A> {
                 }
                 if let Some(st) = self.ui() {
                     let lines: Vec<String> = t.split('\n').filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
-                    st.pages = lines.chunks(6).map(|c| story::Page { person: None, face: None, name: String::new(), lines: c.to_vec() }).collect();
-                    st.page = 0;
-                    st.narration = true;
+                    st.show_narration(lines);
                     self.wait = Wait::Dialog;
                 }
             }
@@ -1672,6 +1668,7 @@ impl<A: Assets> Engine<A> {
                     for p in parts {
                         st.caption.push(p.to_string());
                     }
+                    st.caption = story::wrap_lines(&st.caption, 528);
                     st.caption_clear_after = a(3) != 0;
                     if a(2) != 0 {
                         self.wait = Wait::Key;
@@ -1906,9 +1903,13 @@ impl<A: Assets> Engine<A> {
                     Some(pid) => {
                         let name = self.persons.get(pid).map(|p| p.name.clone()).unwrap_or_default();
                         let face = (pid < self.persons.len()).then(|| self.face_of(pid));
-                        lines.chunks(4).map(|c| story::Page { person: Some(pid), face, name: name.clone(), lines: c.to_vec() }).collect()
+                        let wrapped = story::wrap_lines(&lines, 320);
+                        wrapped.chunks(4).map(|c| story::Page { person: Some(pid), face, name: name.clone(), lines: c.to_vec() }).collect()
                     }
-                    None => lines.chunks(6).map(|c| story::Page { person: None, face: None, name: String::new(), lines: c.to_vec() }).collect(),
+                    None => {
+                        let wrapped = story::wrap_lines(&lines, 320);
+                        wrapped.chunks(6).map(|c| story::Page { person: None, face: None, name: String::new(), lines: c.to_vec() }).collect()
+                    }
                 };
                 let (packs, assets) = (&mut self.packs, &mut self.assets);
                 if let Scene::Battle(b) = &mut self.scene {
@@ -3448,10 +3449,7 @@ impl<A: Assets> Engine<A> {
                 // 먼저 알림 (원작 FUN_00431c4c(2, "전투를 오래 끌었으므로 퇴각하겠습니다.")), 그다음 조조군 모두 퇴각 (FUN_004438a5)
                 if !b.limit_said {
                     b.limit_said = true;
-                    let page = story::Page { person: None, face: None, name: String::new(), lines: vec!["전투를 오래 끌었으므로 퇴각하겠습니다.".into()] };
-                    b.ui.pages = vec![page];
-                    b.ui.page = 0;
-                    b.ui.narration = true;
+                    b.ui.show_narration(vec!["전투를 오래 끌었으므로 퇴각하겠습니다.".into()]);
                     self.wait = Wait::Dialog;
                     return;
                 }
@@ -3483,6 +3481,7 @@ impl<A: Assets> Engine<A> {
 
     /// 대사 창 열기 (전투 중이면 말하는 부대에 화면을 맞추고 말풍선). 얼굴을 받는 중이면 false
     fn battle_dialog(&mut self, pages: Vec<story::Page>) -> bool {
+        let pages = story::wrap_dialog_pages(pages, false);
         if let (Some(pid), Scene::Battle(b)) = (pages.first().and_then(|p| p.person), &mut self.scene) {
             if let Some(u) = b.unit_of(pid).filter(|&u| b.units[u].visible) {
                 let (x, y) = (b.units[u].x, b.units[u].y);
@@ -3511,6 +3510,7 @@ impl<A: Assets> Engine<A> {
             _ => None,
         };
         if let Some(st) = st {
+            st.narration = false;
             if st.show_dialog(packs, assets, pages).is_err() {
                 return false;
             }
@@ -3570,7 +3570,8 @@ impl<A: Assets> Engine<A> {
             } else {
                 self.persons.iter().position(|p| p.name == name)
             };
-            for chunk in body.chunks(4) {
+            let wrapped = story::wrap_lines(&body, if pid.is_some() { 320 } else { 384 });
+            for chunk in wrapped.chunks(4) {
                 pages.push(story::Page { person: pid, face: pid.map(|i| self.face_of(i)), name: name.clone(), lines: chunk.to_vec() });
             }
         }
