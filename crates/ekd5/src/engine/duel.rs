@@ -1057,17 +1057,20 @@ pub fn fallback_mask(f: &Font, text: &str, h: i32) -> Mask {
     scr.clear(0);
     draw_text(&mut scr, f, 0, 0, text, 1);
     let n = encoding_rs::EUC_KR.encode(text).0.len() as i32;
-    let (w0, h0) = (n * 8, 16);
-    let k = (h / 16).max(1);
-    let mut px = vec![0u8; (w0 * k * h0 * k) as usize];
-    for y in 0..h0 * k {
-        for x in 0..w0 * k {
-            if scr.px[((y / k) * 640 + x / k) as usize] != 0 {
-                px[(y * w0 * k + x) as usize] = 1;
+    let (w0, h0) = ((n * 8).clamp(1, 640), 16);
+    let h_out = h.max(16);
+    let w_out = (w0 * h_out / h0).max(1);
+    let mut px = vec![0u8; (w_out * h_out) as usize];
+    for y in 0..h_out {
+        let sy = (y * h0 / h_out).min(h0 - 1);
+        for x in 0..w_out {
+            let sx = (x * w0 / w_out).min(w0 - 1);
+            if scr.px[(sy * 640 + sx) as usize] != 0 {
+                px[(y * w_out + x) as usize] = 1;
             }
         }
     }
-    Mask { w: w0 * k, h: h0 * k, px, ..Default::default() }
+    Mask { w: w_out, h: h_out, px, ..Default::default() }
 }
 
 /// 호스트가 그린 글자 모양 ("@txt/높이/글" 자료: 폭 u16, 높이 u16, 칸마다 0/1)

@@ -3778,7 +3778,10 @@ impl<A: Assets> Engine<A> {
     }
 
     /// 큰 글자 모양 (웹이 원작 굴림체 굵게로 그려 줌 "@txt/높이/글", 없으면 비트맵 글꼴)
+    /// 긴 장 제목·전투 이름이 640폭 화면 좌우에서 잘리지 않도록 글자 길이에 맞춰 높이를 자동 축소 (최대 폭 528px)
     fn text_mask(&mut self, text: &str, h: i32) -> Result<duel::Mask, Pending> {
+        let units: i32 = text.chars().map(|c| if (c as u32) < 0x80 { 1 } else { 2 }).sum::<i32>().max(1);
+        let h = h.min((1056 / units).max(24)) & !1;
         let fb = |e: &Self| e.font.as_ref().map(|f| duel::fallback_mask(f, text, h)).unwrap_or_default();
         let mut m = match self.assets.get(&format!("@txt/{h}/{text}")) {
             Asset::Pending => return Err(Pending),

@@ -36,7 +36,9 @@
     for (const ln of lines) {
       if (!ln) continue;
       const [xs, ys, ws, hs, sz, ls, text] = ln.split("\t");
-      const x = +xs, y = +ys, mw = +ws, mh = +hs, h = +sz || mh;
+      const rawW = +ws, mh = +hs, mw = Math.min(rawW, 536);
+      const x = rawW > 536 ? (320 - mw / 2) : +xs, y = +ys;
+      const h = Math.min(+sz || mh, Math.round(mh * mw / Math.max(1, rawW)));
       const chars = [...text];
       const cells = chars.map((ch) => (ch.charCodeAt(0) < 0x80 ? h / 2 : h));
       const total = cells.reduce((a, b) => a + b, 0) || 1;
