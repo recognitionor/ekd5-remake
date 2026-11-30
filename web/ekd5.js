@@ -422,6 +422,8 @@
   sndLabels();
   document.getElementById("snd").addEventListener("click", (e) => { e.preventDefault(); unlockAudio(); sndPanel.style.display = sndPanel.style.display === "flex" ? "none" : "flex"; });
   document.getElementById("sndClose").addEventListener("click", () => { sndPanel.style.display = "none"; });
+  const testToolBtn = document.getElementById("testToolBtn");
+  if (testToolBtn) testToolBtn.addEventListener("click", () => { location.href = "test.html"; });
   // 홈 화면 설치 안내 다시 보기 (설치된 앱으로 열었으면 숨김)
   const installBtn = document.getElementById("installBtn");
   if (!window.ekd5Install || window.ekd5Install.standalone) installBtn.style.display = "none";
@@ -556,16 +558,33 @@
   // 시작: 도중에 고른 칸이 있으면 그것, 아니면 저장이 있을 때 고르기 창
   // 재정비 저장 대신: 자동 저장이 출진 직전 본진이면 엔진에 알려 둠 (새로고침해도 패배 뒤 재정비 가능. 엔진이 단계를 맞춰 봄)
   { const a = ls.get("ekd5-save"); if (a && a[0] === "{") withStr(a, (p, n) => w.set_regroup(p, n)); }
-  let want = null;
-  try { want = sessionStorage.getItem("ekd5-load"); sessionStorage.removeItem("ekd5-load"); } catch (_) {}
-  if (want === "auto" && ls.get("ekd5-save")) withStr(ls.get("ekd5-save"), (p, n) => w.restore(p, n));
-  else if (want === "branch" && ls.get("ekd5-branch")) withStr(ls.get("ekd5-branch"), (p, n) => w.restore(p, n));
-  else if (want === "carry" && ls.get("ekd5-branch") && ls.get("ekd5-carry")) { withStr(ls.get("ekd5-branch"), (p, n) => w.restore(p, n)); withStr(ls.get("ekd5-carry"), (p, n) => w.set_carry(p, n)); }
-  else if (want && ls.get("ekd5-slot-" + want)) withStr(ls.get("ekd5-slot-" + want), (p, n) => w.quick_restore(p, n));
-  else {
-    const any = [...Array(NSLOT)].some((_, k) => ls.get("ekd5-slot-" + (k + 1)));
-    const auto = ls.get("ekd5-save");
-    if (any || ls.get("ekd5-branch") || (auto && !/^[123];0;/.test(auto))) openSlots("start");
+  const urlParams = new URLSearchParams(location.search);
+  const testBattle = urlParams.has("battle") ? parseInt(urlParams.get("battle"), 10) : null;
+  const isTestMode = testBattle !== null && !Number.isNaN(testBattle);
+  let testAutoTitle = false, testSkipIntro = false, testPulse = 0;
+  if (isTestMode) {
+    const testMap = parseInt(urlParams.get("map") || "0", 10) || 0;
+    const rosterIds = (urlParams.get("roster") || "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14").split(",").map(Number).filter((x) => !Number.isNaN(x));
+    const lv = Math.min(45, Math.max(5, 5 + Math.round(testMap * 0.7)));
+    const offs = rosterIds.map((id) => `${id}:${lv}:0:255.0:255.0:255:0:0`).join(",");
+    const snap = `3;${testBattle};;${rosterIds.join(",")};${offs};50000;87.1,87.1,88.1,89.1;50;0;0;;-;-;15;0;0`;
+    withStr(snap, (p, n) => w.restore(p, n));
+    testAutoTitle = true;
+    testSkipIntro = urlParams.get("skip") === "1";
+    const backBtn = document.getElementById("testBackBtn");
+    if (backBtn) { backBtn.href = "test.html#map=" + testMap; backBtn.style.display = "block"; }
+  } else {
+    let want = null;
+    try { want = sessionStorage.getItem("ekd5-load"); sessionStorage.removeItem("ekd5-load"); } catch (_) {}
+    if (want === "auto" && ls.get("ekd5-save")) withStr(ls.get("ekd5-save"), (p, n) => w.restore(p, n));
+    else if (want === "branch" && ls.get("ekd5-branch")) withStr(ls.get("ekd5-branch"), (p, n) => w.restore(p, n));
+    else if (want === "carry" && ls.get("ekd5-branch") && ls.get("ekd5-carry")) { withStr(ls.get("ekd5-branch"), (p, n) => w.restore(p, n)); withStr(ls.get("ekd5-carry"), (p, n) => w.set_carry(p, n)); }
+    else if (want && ls.get("ekd5-slot-" + want)) withStr(ls.get("ekd5-slot-" + want), (p, n) => w.quick_restore(p, n));
+    else {
+      const any = [...Array(NSLOT)].some((_, k) => ls.get("ekd5-slot-" + (k + 1)));
+      const auto = ls.get("ekd5-save");
+      if (any || ls.get("ekd5-branch") || (auto && !/^[123];0;/.test(auto))) openSlots("start");
+    }
   }
 
   // ---------- 동영상 (원작 LOGO/OPEN/END.AVI → mp4). 탭하면 건너뜀 ----------
@@ -584,7 +603,7 @@
   movie.addEventListener("ended", endMovie);
   movie.addEventListener("error", endMovie);
   movie.addEventListener("pointerdown", (e) => { e.preventDefault(); unlockAudio(); endMovie(); });
-  w.enable_movies();
+  if (!isTestMode) w.enable_movies();
 
   // ---------- 사실·가상 게이지 (원작 FUN_00478905 / FUN_0040d717): 가로 200, 채움(빨강) = 사실×2, 나머지(파랑) = 가상, MARK 무늬
   // 채움 0x00 (16 미만이면 0x40), 나머지 0xC0 (85 이상이면 0x40). 바뀔 때 다섯 번에 나눠 깜빡이며 움직임
@@ -620,7 +639,8 @@
     const m = mouse || [0, 0];
     // 빨리 감기 중 대사 대기면 8틱마다 결정 키
     let auto = 0;
-    if (speed >= 4 && w.waiting_text()) { if (++fastTick >= 8) { fastTick = 0; auto = KEY.DECIDE; } } else fastTick = 0;
+    if (testAutoTitle || (testSkipIntro && w.waiting_text())) { if (++testPulse % 3 === 0) auto = KEY.DECIDE; }
+    else if (speed >= 4 && w.waiting_text()) { if (++fastTick >= 8) { fastTick = 0; auto = KEY.DECIDE; } } else fastTick = 0;
     w.tick(held | pulseBits | ptrDown | auto, m[0], m[1], mouse ? (hover ? 2 : 1) : 0, click | (alt ? 2 : 0));
     click = 0; alt = 0;
     updateFame(w.fame());
@@ -633,12 +653,16 @@
       else if ("loop" in e) setLoop(e.loop);
       else if ("music" in e) setMusic(e.music);
       else if ("movie" in e) playMovie(e.movie);
-      else if ("common" in e) { try { localStorage.setItem("ekd5-common", e.common); } catch (_) {} }
-      else if ("ending" in e) { try { const k = "ekd5-endings", v = new Set((localStorage.getItem(k) || "").split(",").filter(Boolean)); v.add(String(e.ending)); localStorage.setItem(k, [...v].join(",")); } catch (_) {} }
-      else if ("carry" in e) { try { localStorage.setItem("ekd5-carry", e.carry); } catch (_) {} }
-      else if ("branch" in e) { try { localStorage.setItem("ekd5-branch", e.branch); } catch (_) {} }
-      else if ("save" in e) { try { if (e.save) localStorage.setItem("ekd5-save", e.save); else localStorage.removeItem("ekd5-save"); } catch (_) {} }
-      else if ("log" in e) console.log("[ekd5]", e.log);
+      else if ("common" in e) { if (!isTestMode) try { localStorage.setItem("ekd5-common", e.common); } catch (_) {} }
+      else if ("ending" in e) { if (!isTestMode) try { const k = "ekd5-endings", v = new Set((localStorage.getItem(k) || "").split(",").filter(Boolean)); v.add(String(e.ending)); localStorage.setItem(k, [...v].join(",")); } catch (_) {} }
+      else if ("carry" in e) { if (!isTestMode) try { localStorage.setItem("ekd5-carry", e.carry); } catch (_) {} }
+      else if ("branch" in e) { if (!isTestMode) try { localStorage.setItem("ekd5-branch", e.branch); } catch (_) {} }
+      else if ("save" in e) { if (!isTestMode) try { if (e.save) localStorage.setItem("ekd5-save", e.save); else localStorage.removeItem("ekd5-save"); } catch (_) {} }
+      else if ("log" in e) {
+        if (e.log.startsWith("단계 ")) testAutoTitle = false;
+        if (e.log.startsWith("아군 차례 ")) testSkipIntro = false;
+        console.log("[ekd5]", e.log);
+      }
     }
   }
   const soundHint = document.getElementById("soundHint");

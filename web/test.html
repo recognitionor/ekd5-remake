@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>전장 전체 뷰어 & 실전 테스트 도구</title>
+<style>
+  :root {
+    --bg: #110f0d; --panel: #1b1713; --panel2: #251f19; --bd: #4a3b2a; --gold: #e4b566;
+    --fg: #ece6dc; --muted: #a69b8a; --accent: #9a642c; --accent-bd: #d4944c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif; overflow: hidden; }
+  #layout { display: flex; height: 100vh; height: 100dvh; width: 100vw; }
+  #side { width: 330px; min-width: 270px; max-width: 40vw; background: var(--panel); border-right: 1px solid var(--bd);
+    display: flex; flex-direction: column; z-index: 10; }
+  .head { padding: 12px 14px 10px; border-bottom: 1px solid var(--bd); display: flex; flex-direction: column; gap: 8px; }
+  .titleRow { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .titleRow h1 { margin: 0; font-size: 16px; color: var(--gold); letter-spacing: -0.2px; }
+  .gameLinks { display: flex; gap: 5px; flex-wrap: wrap; }
+  .gameLinks a { font-size: 12px; padding: 4px 8px; border-radius: 6px; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--bd); text-decoration: none; font-weight: 600; }
+  .gameLinks a.on { background: var(--accent); border-color: var(--accent-bd); color: #fff; }
+  #search { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--bd); background: #120f0c;
+    color: var(--fg); font-size: 13px; outline: none; }
+  #search:focus { border-color: var(--gold); }
+  #filters { display: flex; gap: 5px; flex-wrap: wrap; }
+  .chip { font-size: 12px; padding: 5px 8px; border-radius: 999px; border: 1px solid var(--bd); background: var(--panel2);
+    color: var(--muted); cursor: pointer; font-weight: 600; }
+  .chip.on { background: #3b2a17; border-color: var(--gold); color: var(--gold); }
+  #list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .item { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 8px; cursor: pointer;
+    border: 1px solid transparent; background: transparent; color: var(--fg); text-align: left; }
+  .item:hover { background: rgba(255,255,255,.05); }
+  .item.on { background: #332415; border-color: var(--accent-bd); }
+  .itemTop { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 14px; font-weight: 700; }
+  .itemNo { color: var(--gold); font-variant-numeric: tabular-nums; margin-right: 4px; }
+  .itemSize { font-size: 11px; color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .itemSub { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .tag { padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,.08); color: #d8ccb8; font-size: 10.5px; }
+  .tag.castle { background: rgba(220,120,60,.24); color: #ffb580; border: 1px solid rgba(220,120,60,.4); }
+  .tag.bridge { background: rgba(80,180,230,.22); color: #9ce0ff; border: 1px solid rgba(80,180,230,.38); }
+
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; background: #0b0a09; }
+  #topbar { padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--bd);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; z-index: 5; }
+  .curInfo { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  #curTitle { font-size: 17px; font-weight: 800; color: var(--gold); }
+  #curMeta { font-size: 12.5px; color: var(--muted); }
+  .actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button.btn, a.btn { font-size: 13px; font-weight: 700; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--bd);
+    background: var(--panel2); color: var(--fg); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+  button.btn:hover, a.btn:hover { border-color: var(--gold); }
+  button.btn.on { background: #3b2a17; border-color: var(--gold); color: var(--gold); }
+  a.btn.primary { background: var(--accent); border-color: var(--accent-bd); color: #fff; }
+  a.btn.primary.disabled { opacity: .4; pointer-events: none; }
+
+  # stageWrap { flex: 1; position: relative; overflow: hidden; }
+  #viewport { flex: 1; position: relative; overflow: hidden; cursor: grab; touch-action: none; }
+  #viewport.dragging { cursor: grabbing; }
+  #cv { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: pixelated; box-shadow: 0 8px 32px rgba(0,0,0,.75); }
+  #loading { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,.82);
+    border: 1px solid var(--bd); padding: 12px 20px; border-radius: 10px; font-size: 14px; pointer-events: none; display: none; }
+  #hud { padding: 6px 12px; background: var(--panel); border-top: 1px solid var(--bd); font-size: 12.5px; color: var(--muted);
+    display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+  #hud b { color: var(--fg); }
+  #toggleSide { display: none; }
+
+  @media (max-width: 820px) {
+    #side { position: fixed; left: 0; top: 0; bottom: 0; width: min(320px, 84vw); max-width: 84vw;
+      transform: translateX(-100%); transition: transform .2s ease; box-shadow: 8px 0 24px rgba(0,0,0,.7); }
+    #side.open { transform: translateX(0); }
+    #toggleSide { display: inline-flex; }
+  }
+</style>
+</head>
+<body>
+<div id="layout">
+  <aside id="side">
+    <div class="head">
+      <div class="titleRow">
+        <h1 id="gameTitle">전장 테스트 도구</h1>
+        <a class="btn" href="./" style="padding:4px 8px;font-size:12px">게임 화면</a>
+      </div>
+      <div class="gameLinks" id="gameLinks" style="display:none"></div>
+      <input id="search" type="search" placeholder="전장 번호·이름 검색 (예: 사수관, 성, 12)">
+      <div id="filters"></div>
+    </div>
+    <div id="list"></div>
+  </aside>
+  <main id="main">
+    <div id="topbar">
+      <div class="curInfo">
+        <button class="btn" id="toggleSide">☰ 목록</button>
+        <button class="btn" id="prevBtn" title="이전 전장 (←)">◀</button>
+        <button class="btn" id="nextBtn" title="다음 전장 (→)">▶</button>
+        <span id="curTitle">불러오는 중…</span>
+        <span id="curMeta"></span>
+      </div>
+      <div class="actions">
+        <button class="btn" id="fitBtn">화면 맞춤</button>
+        <button class="btn" id="z1Btn">1× 원본</button>
+        <button class="btn" id="z2Btn">2× 확대</button>
+        <button class="btn" id="gridBtn" title="48×48 타일 격자 및 성곽·성문·다리 지형 색상 표시">지형·성곽 표시</button>
+        <a class="btn primary" id="playBtn" href="#">⚔️ 실전 바로 입장</a>
+      </div>
+    </div>
+    <div id="viewport">
+      <canvas id="cv"></canvas>
+      <div id="loading">전장 지도를 불러오는 중…</div>
+    </div>
+    <div id="hud">
+      <span id="tileInfo">마우스나 손가락을 지도 위에 올리면 좌표·지형이 표시됩니다 (휠 확대·축소, 끌어서 이동, ←/→ 전장 이동)</span>
+      <span id="zoomInfo">배율 100%</span>
+    </div>
+  </main>
+</div>
+
+<script>
+(async () => {
+  const DATA_VER = "dev";
+  const VQ = DATA_VER === "dev" ? "" : "?v=" + DATA_VER;
+
+  // ---------- KOEI Ls12 해제 & 256색 팔레트 ----------
+  function be32(d, p) {
+    return ((d[p] << 24) | (d[p + 1] << 16) | (d[p + 2] << 8) | d[p + 3]) >>> 0;
+  }
+  function ls12Entries(d) {
+    if (d.length < 0x110 || d[0] !== 0x4c || d[1] !== 0x73 || d[2] !== 0x31 || d[3] !== 0x32) return [];
+    const out = [];
+    for (let p = 0x110; p + 12 <= d.length; p += 12) {
+      const packed = be32(d, p), size = be32(d, p + 4), offset = be32(d, p + 8);
+      if (!packed) break;
+      out.push({ packed, size, offset });
+    }
+    return out;
+  }
+  function ls12Unpack(d, e) {
+    if (!e) return new Uint8Array(0);
+    if (e.packed === e.size) return d.subarray(e.offset, e.offset + e.size);
+    const dic = d.subarray(0x10, 0x110);
+    let p = e.offset, b = 0;
+    const out = new Uint8Array(e.size);
+    let w = 0;
+    const bit = () => {
+      const v = p < d.length ? (d[p] >> (7 - b)) & 1 : 0;
+      if (++b === 8) { b = 0; p++; }
+      return v;
+    };
+    const code = () => {
+      let c = 0, n = 0;
+      while (true) {
+        const bt = bit();
+        c = ((c << 1) | bt) >>> 0;
+        n++;
+        if (bt === 0 || n > 24) break;
+      }
+      let c2 = 0;
+      for (let i = 0; i < n; i++) c2 = ((c2 << 1) | bit()) >>> 0;
+      return (c + c2) >>> 0;
+    };
+    while (w < e.size && p <= d.length) {
+      const c = code();
+      if (c < 256) {
+        out[w++] = dic[c];
+      } else {
+        const dist = c - 256;
+        const len = code() + 3;
+        if (dist === 0 || dist > w) break;
+        for (let i = 0; i < len && w < e.size; i++) {
+          out[w] = out[w - dist];
+          w++;
+        }
+      }
+    }
+    return out;
+  }
+
+  const SYS_LO = [[0,0,0],[128,0,0],[0,128,0],[128,128,0],[0,0,128],[128,0,128],[0,128,128],[192,192,192],[192,220,192],[166,202,240]];
+  const SYS_HI = [[255,251,240],[160,160,164],[128,128,128],[255,0,0],[0,255,0],[255,255,0],[0,0,255],[255,0,255],[0,255,255],[255,255,255]];
+  function paletteFromBytes(d) {
+    const pal = new Uint8Array(256 * 3);
+    for (let i = 0; i < 10; i++) pal.set(SYS_LO[i], i * 3);
+    for (let i = 0; i < 10; i++) pal.set(SYS_HI[i], (246 + i) * 3);
+    for (let i = 10; i < 246; i++) {
+      const o = i * 3;
+      if (o + 2 < d.length) {
+        pal[o]     = (d[o + 1] >> 4) << 4;
+        pal[o + 1] = (d[o + 2] >> 4) << 4;
+        pal[o + 2] = (d[o]     >> 4) << 4;
+      }
+    }
+    return pal;
+  }
+
+  async function fetchBin(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(url + " HTTP " + r.status);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+
+  const loadingEl = document.getElementById("loading");
+  loadingEl.style.display = "block";
+  const GAME_ID = "ekd5";
+  const GAME_NAME = "전장 테스트 (조조전)";
+  const STAGE_FOR_MAP = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91, 93, 95, 97, 99, 101, 103, 105, 107, 109, 111, 113, 115];
+  const ROSTER_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+  const [imsgRaw, tTxt, hexzRaw, spalRaw] = await Promise.all([
+    fetchBin("data/IMSG.E5" + VQ),
+    fetch("data/TERRAIN.TXT" + VQ).then((r) => r.ok ? r.text() : ""),
+    fetchBin("data/HEXZMAP.E5" + VQ),
+    fetchBin("data/SPALET.E5" + VQ),
+  ]);
+  const eucDec = new TextDecoder("euc-kr");
+  const hexzEnts = ls12Entries(hexzRaw);
+  const spalEnts = ls12Entries(spalRaw);
+  const tNames = tTxt.split(/\r?\n/);
+  const battles = STAGE_FOR_MAP.map((st, k) => {
+    const slice = imsgRaw.subarray((250 + k) * 216, (250 + k + 1) * 216);
+    const z = slice.indexOf(0);
+    const title = eucDec.decode(z >= 0 ? slice.subarray(0, z) : slice).trim() || `전장 ${String(k + 1).padStart(2, "0")}`;
+    const hx = ls12Unpack(hexzRaw, hexzEnts[k]);
+    const cols = (hx[0] * 16 / 48) | 0, rows = (hx[1] * 16 / 48) | 0;
+    const terr = hx.subarray(2, 2 + cols * rows);
+    let castleCnt = 0, hasCastle = false, hasBridge = false, waterCnt = 0, mtnCnt = 0;
+    for (let i = 0; i < terr.length; i++) {
+      const t = terr[i];
+      if (t === 0x0f || t === 0x10 || t === 0x11) hasCastle = true;
+      if (t >= 0x0e && t <= 0x12) castleCnt++;
+      if (t === 0x09) hasBridge = true;
+      if (t === 0x07 || t === 0x08 || t === 0x19) waterCnt++;
+      if (t === 0x05 || t === 0x06 || t === 0x18) mtnCnt++;
+    }
+    const tags = [];
+    if (hasCastle || castleCnt >= 6) tags.push("성곽");
+    if (hasBridge) tags.push("다리");
+    if (waterCnt >= 8) tags.push("강·수전");
+    if (mtnCnt >= 12) tags.push("산악");
+    const sIdx = st > 0 ? ((st - 1) / 2) | 0 : -1;
+    const script = sIdx < 0 ? null : (GAME_ID === "ekd5" ? `S_${Math.floor(sIdx / 10)}${sIdx % 10}.EEX` : `S_${String(sIdx).padStart(3, "0")}.EEX`);
+    return { map: k, hm: `HM${String(k).padStart(2, "0")}.E5`, title, objective: "", cols, rows, stage: st > 0 ? st : null, script, tags };
+  });
+  const meta = { game: GAME_ID, title: GAME_NAME, roster: ROSTER_IDS, terrain_names: tNames, battles };
+
+  document.title = `${meta.title} — 전장 테스트 도구`;
+  document.getElementById("gameTitle").textContent = `${meta.title} (${meta.battles.length}전장)`;
+
+  // 로컬 개발 서버(8080/8081/8082) 실행 시 작품 간 빠른 전환 링크 표시
+  if (location.hostname === "localhost" || location.hostname === "127.0.0.1") {
+    const gl = document.getElementById("gameLinks");
+    gl.style.display = "flex";
+    gl.innerHTML = `
+      <a href="http://${location.hostname}:8080/test.html" class="${meta.game === "ekd5" ? "on" : ""}">조조전 (58맵)</a>
+      <a href="http://${location.hostname}:8081/test.html" class="${meta.game === "ekd1" ? "on" : ""}">영걸전 (58맵)</a>
+      <a href="http://${location.hostname}:8082/test.html" class="${meta.game === "ekd2" ? "on" : ""}">공명전 (55맵)</a>
+    `;
+  }
+
+  const FILTERS = [
+    { key: "all", label: `전체 (${meta.battles.length})` },
+    { key: "성곽", label: `🏰 성곽 (${meta.battles.filter((b) => b.tags.includes("성곽")).length})` },
+    { key: "다리", label: `🌉 다리 (${meta.battles.filter((b) => b.tags.includes("다리")).length})` },
+    { key: "강·수전", label: `🌊 강·수전 (${meta.battles.filter((b) => b.tags.includes("강·수전")).length})` },
+    { key: "산악", label: `⛰️ 산악 (${meta.battles.filter((b) => b.tags.includes("산악")).length})` },
+  ];
+  let curFilter = "all", query = "", curIdx = 0, showGrid = false;
+
+  const filtersEl = document.getElementById("filters");
+  const listEl = document.getElementById("list");
+  const searchEl = document.getElementById("search");
+  const sideEl = document.getElementById("side");
+  document.getElementById("toggleSide").addEventListener("click", () => sideEl.classList.toggle("open"));
+
+  function visibleBattles() {
+    const q = query.trim().toLowerCase();
+    return meta.battles.filter((b) => {
+      if (curFilter !== "all" && !b.tags.includes(curFilter)) return false;
+      if (!q) return true;
+      const num = String(b.map + 1).padStart(2, "0");
+      return b.title.toLowerCase().includes(q) || num.includes(q) || b.hm.toLowerCase().includes(q) || b.tags.some((t) => t.includes(q));
+    });
+  }
+
+  function renderFilters() {
+    filtersEl.innerHTML = "";
+    for (const f of FILTERS) {
+      const btn = document.createElement("button");
+      btn.className = "chip" + (curFilter === f.key ? " on" : "");
+      btn.textContent = f.label;
+      btn.addEventListener("click", () => {
+        curFilter = f.key;
+        renderFilters();
+        renderList();
+        const vis = visibleBattles();
+        if (vis.length && !vis.some((b) => b.map === curIdx)) selectMap(vis[0].map);
+      });
+      filtersEl.appendChild(btn);
+    }
+  }
+
+  function renderList() {
+    const vis = visibleBattles();
+    listEl.innerHTML = "";
+    for (const b of vis) {
+      const btn = document.createElement("button");
+      btn.className = "item" + (b.map === curIdx ? " on" : "");
+      btn.dataset.map = b.map;
+      const tagsHtml = b.tags.map((t) => `<span class="tag ${t === "성곽" ? "castle" : t === "다리" ? "bridge" : ""}">${t}</span>`).join("");
+      btn.innerHTML = `
+        <div class="itemTop">
+          <span><span class="itemNo">#${String(b.map + 1).padStart(2, "0")}</span>${b.title}</span>
+          <span class="itemSize">${b.cols}×${b.rows}</span>
+        </div>
+        <div class="itemSub">
+          <span>${b.hm}</span>
+          ${b.script ? `<span>· ${b.script}</span>` : `<span style="opacity:.6">· 예비맵</span>`}
+          ${tagsHtml}
+        </div>
+      `;
+      btn.addEventListener("click", () => {
+        selectMap(b.map);
+        sideEl.classList.remove("open");
+      });
+      listEl.appendChild(btn);
+    }
+  }
+  searchEl.addEventListener("input", () => { query = searchEl.value; renderList(); });
+
+  // ---------- 캔버스 뷰포트 & 지형 오버레이 ----------
+  const vp = document.getElementById("viewport");
+  const cv = document.getElementById("cv");
+  const ctx = cv.getContext("2d");
+  const mapCache = new Map();
+  let curState = null; // { b, baseCv, cols, rows, terr }
+  let scale = 1, panX = 0, panY = 0;
+
+  function applyTransform() {
+    cv.style.transform = `translate(${Math.round(panX)}px, ${Math.round(panY)}px) scale(${scale})`;
+    document.getElementById("zoomInfo").textContent = `배율 ${Math.round(scale * 100)}%`;
+  }
+
+  function fitToScreen() {
+    if (!curState) return;
+    const r = vp.getBoundingClientRect();
+    const w = curState.cols * 48, h = curState.rows * 48;
+    scale = Math.min((r.width - 24) / w, (r.height - 24) / h, 2);
+    panX = (r.width - w * scale) / 2;
+    panY = (r.height - h * scale) / 2;
+    applyTransform();
+  }
+
+  function setFixedZoom(z) {
+    if (!curState) return;
+    const r = vp.getBoundingClientRect();
+    const cx = (r.width / 2 - panX) / scale;
+    const cy = (r.height / 2 - panY) / scale;
+    scale = z;
+    panX = r.width / 2 - cx * scale;
+    panY = r.height / 2 - cy * scale;
+    applyTransform();
+  }
+
+  function drawCurrent() {
+    if (!curState) return;
+    const { baseCv, cols, rows, terr } = curState;
+    cv.width = baseCv.width;
+    cv.height = baseCv.height;
+    ctx.drawImage(baseCv, 0, 0);
+    if (!showGrid) return;
+
+    ctx.save();
+    ctx.font = '700 11px -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const t = terr[y * cols + x] ?? 0;
+        const px = x * 48, py = y * 48;
+        let fill = null, label = null;
+        if (t === 0x0f) { fill = "rgba(255,90,50,0.30)"; label = "성벽"; }
+        else if (t === 0x10) { fill = "rgba(255,195,60,0.24)"; label = "성내"; }
+        else if (t === 0x11) { fill = "rgba(255,40,180,0.36)"; label = "성문"; }
+        else if (t === 0x0e || t === 0x12) { fill = "rgba(90,230,120,0.28)"; label = t === 0x12 ? "성채" : "성"; }
+        else if (t === 0x13 || t === 0x14 || t === 0x15 || t === 0x16) { fill = "rgba(120,230,150,0.22)"; label = meta.terrain_names[t] || ""; }
+        else if (t === 0x09) { fill = "rgba(70,210,255,0.30)"; label = "다리"; }
+        if (fill) {
+          ctx.fillStyle = fill;
+          ctx.fillRect(px, py, 48, 48);
+        }
+        ctx.strokeStyle = "rgba(255,255,255,0.18)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 0.5, py + 0.5, 47, 47);
+        if (label) {
+          ctx.fillStyle = "rgba(0,0,0,0.72)";
+          ctx.fillRect(px + 6, py + 16, 36, 16);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(label, px + 24, py + 24);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  async function selectMap(idx) {
+    curIdx = idx;
+    history.replaceState(null, "", "#map=" + idx);
+    for (const el of listEl.querySelectorAll(".item")) {
+      el.classList.toggle("on", Number(el.dataset.map) === idx);
+      if (Number(el.dataset.map) === idx) el.scrollIntoView({ block: "nearest" });
+    }
+    const b = meta.battles[idx];
+    if (!b) return;
+    document.getElementById("curTitle").textContent = `#${String(b.map + 1).padStart(2, "0")} ${b.title}`;
+    document.getElementById("curMeta").textContent = `${b.hm} · ${b.cols}×${b.rows}칸 (${b.cols * 48}×${b.rows * 48}px)${b.objective ? " · 목표: " + b.objective.replace(/\\n/g, " ") : ""}`;
+    const playBtn = document.getElementById("playBtn");
+    if (b.stage !== null && b.stage !== undefined) {
+      playBtn.classList.remove("disabled");
+      playBtn.href = `./?battle=${b.stage}&map=${b.map}&roster=${meta.roster.join(",")}&skip=1`;
+      playBtn.textContent = `⚔️ 실전 바로 입장 (${b.script})`;
+    } else {
+      playBtn.classList.add("disabled");
+      playBtn.href = "#";
+      playBtn.textContent = "예비 맵 (전투 스크립트 없음)";
+    }
+
+    if (mapCache.has(idx)) {
+      curState = mapCache.get(idx);
+      drawCurrent();
+      fitToScreen();
+      return;
+    }
+    loadingEl.style.display = "block";
+    try {
+      const hm = await fetchBin("data/" + b.hm + VQ);
+      const hx = ls12Unpack(hexzRaw, hexzEnts[idx]);
+      const sp = ls12Unpack(spalRaw, spalEnts[idx]);
+      const pal = paletteFromBytes(sp);
+      const cols = (hx[0] * 16 / 48) | 0;
+      const rows = (hx[1] * 16 / 48) | 0;
+      const terr = hx.subarray(2, 2 + cols * rows);
+      const w = cols * 48, h = rows * 48;
+      const baseCv = document.createElement("canvas");
+      baseCv.width = w; baseCv.height = h;
+      const bctx = baseCv.getContext("2d");
+      const img = bctx.createImageData(w, h);
+      const dst = img.data;
+      for (let t = 0; t < cols * rows; t++) {
+        const tx = t % cols, ty = (t / cols) | 0;
+        const baseOff = t * 2304;
+        for (let y = 0; y < 48; y++) {
+          let s = baseOff + y * 48;
+          let d = ((ty * 48 + y) * w + tx * 48) * 4;
+          for (let x = 0; x < 48; x++, s++, d += 4) {
+            const c = hm[s] * 3;
+            dst[d] = pal[c];
+            dst[d + 1] = pal[c + 1];
+            dst[d + 2] = pal[c + 2];
+            dst[d + 3] = 255;
+          }
+        }
+      }
+      bctx.putImageData(img, 0, 0);
+      curState = { b, baseCv, cols, rows, terr };
+      if (mapCache.size > 16) mapCache.delete(mapCache.keys().next().value);
+      mapCache.set(idx, curState);
+      drawCurrent();
+      fitToScreen();
+    } finally {
+      loadingEl.style.display = "none";
+    }
+  }
+
+  document.getElementById("fitBtn").addEventListener("click", fitToScreen);
+  document.getElementById("z1Btn").addEventListener("click", () => setFixedZoom(1));
+  document.getElementById("z2Btn").addEventListener("click", () => setFixedZoom(2));
+  const gridBtn = document.getElementById("gridBtn");
+  gridBtn.addEventListener("click", () => {
+    showGrid = !showGrid;
+    gridBtn.classList.toggle("on", showGrid);
+    drawCurrent();
+  });
+
+  function stepMap(delta) {
+    const vis = visibleBattles();
+    if (!vis.length) return;
+    const pos = vis.findIndex((b) => b.map === curIdx);
+    const next = vis[(pos + delta + vis.length) % vis.length];
+    selectMap(next.map);
+  }
+  document.getElementById("prevBtn").addEventListener("click", () => stepMap(-1));
+  document.getElementById("nextBtn").addEventListener("click", () => stepMap(1));
+  addEventListener("keydown", (e) => {
+    if (document.activeElement === searchEl) return;
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); stepMap(-1); }
+    else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); stepMap(1); }
+    else if (e.key === "g" || e.key === "G") { gridBtn.click(); }
+    else if (e.key === "0") { fitToScreen(); }
+  });
+  addEventListener("resize", fitToScreen);
+
+  // 드래그 이동 & 휠 줌 & 타일 좌표 안내
+  let drag = null;
+  vp.addEventListener("pointerdown", (e) => {
+    vp.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, px: panX, py: panY };
+    vp.classList.add("dragging");
+  });
+  vp.addEventListener("pointermove", (e) => {
+    const r = vp.getBoundingClientRect();
+    if (drag && drag.id === e.pointerId) {
+      panX = drag.px + (e.clientX - drag.sx);
+      panY = drag.py + (e.clientY - drag.sy);
+      applyTransform();
+    }
+    if (curState) {
+      const mx = (e.clientX - r.left - panX) / scale;
+      const my = (e.clientY - r.top - panY) / scale;
+      const tx = Math.floor(mx / 48), ty = Math.floor(my / 48);
+      if (tx >= 0 && ty >= 0 && tx < curState.cols && ty < curState.rows) {
+        const tid = curState.terr[ty * curState.cols + tx];
+        const tname = meta.terrain_names[tid] || `지형 ${tid}`;
+        document.getElementById("tileInfo").innerHTML =
+          `좌표 <b>(${tx}, ${ty})</b> · 지형: <b>${tname}</b> (0x${tid.toString(16).padStart(2, "0")}) · 픽셀 (${tx * 48}, ${ty * 48})`;
+      }
+    }
+  });
+  const endDrag = () => { drag = null; vp.classList.remove("dragging"); };
+  vp.addEventListener("pointerup", endDrag);
+  vp.addEventListener("pointercancel", endDrag);
+  vp.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    if (!curState) return;
+    const r = vp.getBoundingClientRect();
+    const ox = e.clientX - r.left, oy = e.clientY - r.top;
+    const wx = (ox - panX) / scale, wy = (oy - panY) / scale;
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    scale = Math.max(0.2, Math.min(6, scale * factor));
+    panX = ox - wx * scale;
+    panY = oy - wy * scale;
+    applyTransform();
+  }, { passive: false });
+
+  renderFilters();
+  renderList();
+  const hmMatch = location.hash.match(/map=(\d+)/);
+  const startIdx = hmMatch ? Math.min(meta.battles.length - 1, Math.max(0, parseInt(hmMatch[1], 10))) : 0;
+  await selectMap(startIdx);
+})();
+</script>
+</body>
+</html>

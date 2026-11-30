@@ -64,7 +64,10 @@ assert old in s, "BUILD_VER 치환 대상을 찾지 못했습니다"
 p.write_text(s.replace(old, f'const BUILD_VER = "{ver}";', 1), encoding="utf-8")
 ih = pathlib.Path("deploy/public/index.html")
 ih.write_text(ih.read_text(encoding="utf-8").replace('src="ekd5.js"', f'src="ekd5.js?v={ver}"'), encoding="utf-8")
-pathlib.Path("deploy/public/_headers").write_text("/\n  Cache-Control: no-cache\n/index.html\n  Cache-Control: no-cache\n/ekd5.js\n  Cache-Control: no-cache\n", encoding="utf-8")
+th = pathlib.Path("deploy/public/test.html")
+if th.exists():
+    th.write_text(th.read_text(encoding="utf-8").replace('const DATA_VER = "dev";', f'const DATA_VER = "{ver}";', 1), encoding="utf-8")
+pathlib.Path("deploy/public/_headers").write_text("/\n  Cache-Control: no-cache\n/index.html\n  Cache-Control: no-cache\n/ekd5.js\n  Cache-Control: no-cache\n/test.html\n  Cache-Control: no-cache\n/battles.json\n  Cache-Control: no-cache\n", encoding="utf-8")
 PY
 grep -q "const BUILD_VER = \"$VER\";" deploy/public/ekd5.js
 
