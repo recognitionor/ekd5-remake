@@ -104,7 +104,7 @@ cd ekd5-remake
 1. `rustup` 및 `wasm32-unknown-unknown` 타깃 확인·설치
 2. 명령줄 도구(`target/release/ekd5`) 및 웹 엔진(`web/ekd5_web.wasm`) 빌드
 3. **`re/out/`(역공학 디컴파일 산출물) · `data/`(원작 자료) · `orig/`(순정 설치폴더) 복원**:
-   - **자동 복원 (저장소 주인 전용)**: GitHub 계정(`gh auth login` 또는 Git 자격 증명)이 연결되어 있으면 별도 입력 없이 비공개 저장소(`recognitionor/ekd5-private`)에서 `re/out/`, `data/`(380개 파일), `orig/삼국지 조조전`(`EKD5.EXE` 등 순정 347개 전체), `deploy/wrangler.toml`까지 한 번에 자동 복원합니다. (원작 CD 통 이미지까지 받으려면 `./scripts/setup.sh --with-cd`)
+   - **자동 복원 (저장소 주인 전용)**: GitHub 계정(`gh auth login` 또는 Git 자격 증명)이 연결되어 있으면 별도 입력 없이 비공개 저장소(`recognitionor/ekd5-private`)에서 `re/out/`, `data/`(380개 파일), `orig/삼국지 조조전`(`EKD5.EXE` 등 순정 347개 전체), `deploy/wrangler.toml`까지 한 번에 자동 복원합니다. (원작 CD 통 이미지까지 받으려면 `./scripts/setup.sh --with-cd`, 형제 포팅판인 영걸전 `../ekd1-remake` · 공명전 `../ekd2-remake` 까지 함께 복원하려면 `./scripts/setup.sh --with-ports`)
    - **대체 방법 1 — 비공개 배포 서버에서 내려받기**: `./scripts/setup.sh --from-server` (사이트 주소·비밀번호 입력)
    - **대체 방법 2 — 원작 설치 폴더에서 직접 추출하기**: `./scripts/setup.sh --from-disk "<조조전 설치 폴더>" ["<CD 이미지.ccd>"]`
 4. `deploy/functions/_middleware.js` 잠금 미들웨어 배치 및 60틱 헤드리스 구동 점검

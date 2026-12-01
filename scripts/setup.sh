@@ -3,6 +3,7 @@
 #
 # 사용법:
 #   ./scripts/setup.sh                                   # 비공개 Git(ekd5-private)에서 re/out + data + 순정폴더(orig) 자동 복원
+#   ./scripts/setup.sh --with-ports                      # 위 항목 + 형제 포팅판(../ekd1-remake 영걸전, ../ekd2-remake 공명전)까지 한꺼번에 클론·복원
 #   ./scripts/setup.sh --with-cd                         # 위 항목 + 원작 CD 통 이미지(orig-cd/조조전.img 등)까지 복원
 #   ./scripts/setup.sh --from-git                        # 비공개 Git(recognitionor/ekd5-private)에서 강제 복원
 #   ./scripts/setup.sh --from-server                     # 배포된 비공개 Pages에서 data/ 자동 복원
@@ -13,6 +14,7 @@ cd "$(dirname "$0")/.."
 
 MODE="auto"
 WITH_CD=0
+WITH_PORTS=0
 DISK_DIR=""
 CD_FILE=""
 PRIV_REPO="${EKD5_PRIVATE_REPO:-https://github.com/recognitionor/ekd5-private.git}"
@@ -21,6 +23,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --with-cd)
       WITH_CD=1
+      shift
+      ;;
+    --with-ports)
+      WITH_PORTS=1
       shift
       ;;
     --from-git)
@@ -49,7 +55,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -285,8 +291,30 @@ else
   echo "  ! data/ 가 아직 없어 엔진 구동 점검은 건너뛰었습니다."
 fi
 
+if [ "$WITH_PORTS" = "1" ]; then
+  echo ""
+  echo "=== [추가] 형제 포팅판(../ekd1-remake 영걸전 · ../ekd2-remake 공명전) 준비 ==="
+  PARENT_DIR="$(cd .. && pwd)"
+  for PORT_REPO in ekd1-remake ekd2-remake; do
+    TARGET_DIR="$PARENT_DIR/$PORT_REPO"
+    if [ -d "$TARGET_DIR/.git" ]; then
+      echo "  → $PORT_REPO 최신 코드 갱신 중..."
+      git -C "$TARGET_DIR" pull --ff-only || true
+    else
+      echo "  → 비공개 저장소(recognitionor/$PORT_REPO) 클론 중..."
+      if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        gh repo clone "recognitionor/$PORT_REPO" "$TARGET_DIR"
+      else
+        git clone "https://github.com/recognitionor/$PORT_REPO.git" "$TARGET_DIR"
+      fi
+    fi
+    (cd "$TARGET_DIR" && ./scripts/setup.sh)
+  done
+fi
+
 echo ""
 echo "준비 완료! 다음 명령으로 바로 이어서 작업할 수 있습니다:"
-echo "  - 로컬 브라우저 실행: ./scripts/dev.sh"
+echo "  - 로컬 브라우저 실행: ./scripts/dev.sh (전장 뷰어: http://localhost:8080/test.html)"
+echo "  - 영걸전·공명전 동시 복원: ./scripts/setup.sh --with-ports"
 echo "  - Cloudflare 배포:   ./scripts/deploy.sh"
 echo "  - AI 작업 이어하기:  이 폴더에서 claude 또는 agy 실행 (CLAUDE.md · AGENTS.md 자동 인식)"
