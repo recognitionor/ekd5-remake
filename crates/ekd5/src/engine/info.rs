@@ -301,8 +301,8 @@ impl<A: Assets> Engine<A> {
         let unit_note = wrap(&self.imsg_text(350 + v.off.job as usize), RIGHT.2 - 20);
         let strat_desc = strat_sel.and_then(|i| v.strats.get(i)).map(|s| wrap(&self.imsg_text(150 + s.0 as usize), RIGHT.2 - 20)).unwrap_or_default();
         let icons: Vec<Option<Rc<Pic>>> = [v.off.weapon.map(|w| w.0), v.off.armor.map(|a| a.0), v.off.acc].iter().map(|id| id.and_then(|i| self.icons.item_big(&items, i, &pal))).collect();
-        // 무력·지력·통솔·민첩·운은 자료 값의 2배로 보여 줌 (원작 FUN_0040743a 인자 1 — 장수 정보 FUN_0045e697, 출진 FUN_0047a5e3)
-        let ps = self.persons.get(v.person).map(|x| x.stats).unwrap_or_default();
+        // 무력·지력·통솔·민첩·운은 장수 현재 기본치(열매 반영)의 2배로 보여 줌 (원작 FUN_0040743a 인자 1 — 장수 정보 FUN_0045e697)
+        let ps = v.off.base;
         let mv = jobs.get(v.off.job as usize * 27).copied().unwrap_or(0) as i32 + v.off.equip_bonus(&items, 7) as i32;
         let Some(f) = self.font.as_ref() else { return };
         let scr = &mut self.screen;

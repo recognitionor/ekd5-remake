@@ -182,7 +182,7 @@ pub struct Engine<A: Assets> {
     /// DATA.E5[0] 원자료, 아이템 표
     pub person_data: Rc<Vec<u8>>,
     /// 불러온 장수 레벨 (자료 적재 뒤 적용)
-    pending_offs: Vec<(usize, u8, u8, Option<(u8, u8)>, Option<(u8, u8)>, Option<u8>, [u8; 2], Option<(u8, [u16; 5], u16, u16)>)>,
+    pending_offs: Vec<(usize, u8, u8, Option<(u8, u8)>, Option<(u8, u8)>, Option<u8>, [u8; 2], Option<(u8, [u16; 5], u16, u16, Option<[u8; 5]>)>)>,
     pub items: Rc<Vec<u8>>,
     /// 장(이야기 단계)마다 상점 목록 (DATA.E5[2], 36바이트 × 58: u16 무기상 주인, u16 도구상 주인, 무기·방어구 16, 도구 16, 0xFF 없음 — 원작 FUN_0041dd5e / FUN_0040e13c)
     pub shops: Rc<Vec<u8>>,
@@ -498,11 +498,14 @@ impl<A: Assets> Engine<A> {
                 let mut o = crate::officer::Officer::from_data(p, r);
                 o.set_level(&self.jobs, lv);
                 o.exp = ex;
-                if let Some((job, stats, hp, mp)) = grown {
+                if let Some((job, stats, hp, mp, base)) = grown {
                     o.job = job;
                     o.stats = stats;
                     o.max_hp = hp;
                     o.max_mp = mp;
+                    if let Some(b) = base {
+                        o.base = b;
+                    }
                 }
                 if has_eq {
                     o.weapon = w;
@@ -3665,7 +3668,22 @@ impl<A: Assets> Engine<A> {
             .values()
             .map(|o| {
                 let it = |x: Option<(u8, u8)>| x.map_or("255.0".into(), |(i, l)| format!("{i}.{l}"));
-                format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", o.person, o.level, o.exp, it(o.weapon), it(o.armor), o.acc.unwrap_or(255), o.gear_exp[0], o.gear_exp[1], o.job, o.stats.map(|v| v.to_string()).join("."), o.max_hp, o.max_mp)
+                format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                    o.person,
+                    o.level,
+                    o.exp,
+                    it(o.weapon),
+                    it(o.armor),
+                    o.acc.unwrap_or(255),
+                    o.gear_exp[0],
+                    o.gear_exp[1],
+                    o.job,
+                    o.stats.map(|v| v.to_string()).join("."),
+                    o.max_hp,
+                    o.max_mp,
+                    o.base.map(|v| v.to_string()).join(".")
+                )
             })
             .collect();
         let inv: Vec<String> = self.inventory.iter().map(|(i, l)| format!("{i}.{l}")).collect();
@@ -3701,9 +3719,13 @@ impl<A: Assets> Engine<A> {
                 let v: Vec<&str> = e.split(':').collect();
                 let n = |i: usize| v.get(i).and_then(|x| x.parse::<u32>().ok());
                 // 예전 판 저장에는 없음 (레벨로 다시 계산)
-                let grown = |v: &[&str]| -> Option<(u8, [u16; 5], u16, u16)> {
+                let grown = |v: &[&str]| -> Option<(u8, [u16; 5], u16, u16, Option<[u8; 5]>)> {
                     let st: Vec<u16> = v.get(9)?.split('.').filter_map(|x| x.parse().ok()).collect();
-                    Some((v.get(8)?.parse().ok()?, st.try_into().ok()?, v.get(10)?.parse().ok()?, v.get(11)?.parse().ok()?))
+                    let base: Option<[u8; 5]> = v
+                        .get(12)
+                        .and_then(|s| s.split('.').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>())
+                        .and_then(|b| b.try_into().ok());
+                    Some((v.get(8)?.parse().ok()?, st.try_into().ok()?, v.get(10)?.parse().ok()?, v.get(11)?.parse().ok()?, base))
                 };
                 let eq = |i: usize| -> Option<(u8, u8)> {
                     let (a, b) = v.get(i)?.split_once('.')?;

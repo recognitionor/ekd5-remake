@@ -3335,6 +3335,20 @@ impl Battle {
                         self.popup = Some((tx * CELL + 4 - self.cam.0, ty * CELL - 8 - self.cam.1, msg, 30));
                     }
                 }
+                if t > 47 {
+                    if self.fx_req.is_some() {
+                        return false;
+                    }
+                    if let Some(mut f) = self.fx.take() {
+                        if f.sound_now() {
+                            self.sounds.push(format!("SE_M_{:02}.WAV", f.sound));
+                        }
+                        if !f.advance() {
+                            self.fx = Some(f);
+                            return false;
+                        }
+                    }
+                }
                 if t >= 47 + 40 {
                     self.dmg_win = None;
                     if self.run_levelup() {
@@ -3387,21 +3401,31 @@ impl Battle {
         out
     }
 
-    /// 인수를 쓸 수 없는 까닭 (원작 FUN_0041ea39 종류 0x4c)
+    /// 인수·경험의 열매를 쓸 수 없는 까닭 (원작 FUN_0041ea39 종류 0x4b·0x4c)
     fn tool_refusal(&self, inv: usize, t: usize) -> Option<String> {
         let &(it, _) = self.inventory.get(inv)?;
-        if self.items.get(it as usize * 25 + 17) != Some(&0x4C) {
-            return None;
-        }
+        let ty = self.items.get(it as usize * 25 + 17).copied()?;
         let o = &self.units[t].off;
-        if o.job >= 0x27 {
-            Some("클래스 업을 할 수 없는 부대입니다.".into())
-        } else if o.job % 3 == 2 {
-            Some("더 이상 클래스를 올릴 수 없습니다.".into())
-        } else if (o.level as u32) < (o.job as u32 % 3 + 1) * 15 {
-            Some(format!("다음 클래스는 레벨이 {}이상 필요합니다.", (o.job as u32 % 3 + 1) * 15))
-        } else {
-            None
+        match ty {
+            0x4B => {
+                if o.person >= 0x1A || o.level >= 50 {
+                    Some("더 이상 레벨을 올릴 수 없습니다.".into())
+                } else {
+                    None
+                }
+            }
+            0x4C => {
+                if o.job >= 0x27 {
+                    Some("클래스 업을 할 수 없는 부대입니다.".into())
+                } else if o.job % 3 == 2 {
+                    Some("더 이상 클래스를 올릴 수 없습니다.".into())
+                } else if (o.level as u32) < (o.job as u32 % 3 + 1) * 15 {
+                    Some(format!("다음 클래스는 레벨이 {}이상 필요합니다.", (o.job as u32 % 3 + 1) * 15))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -3477,46 +3501,65 @@ impl Battle {
         let (ty, v) = (rec(17), rec(21) as i32);
         let jobs = self.jobs.clone();
         let items = self.items.clone();
+        let mid = (self.units[t].x * CELL + CELL / 2, self.units[t].y * CELL + CELL / 2);
         let un = &mut self.units[t];
         match ty {
             0x3F => {
-                let h = if v == 0xFF { un.max_hp } else { v }.min(un.max_hp - un.hp);
+                let h = if v == 0xFF { un.max_hp } else { v }.min(un.max_hp - un.hp).max(0);
                 un.hp += h;
                 format!("+{h}")
             }
             0x40 => {
-                let m = v.min(un.off.mp_max(&items) as i32 - un.mp);
+                let m = v.min(un.off.mp_max(&items) as i32 - un.mp).max(0);
                 un.mp += m;
                 format!("MP+{m}")
             }
             0x41 => {
                 un.status &= !status::CONFUSE;
+                self.fx_req = Some((44, vec![mid]));
                 "혼란 회복".into()
             }
             0x42 => {
                 un.status &= !status::POISON;
+                self.fx_req = Some((44, vec![mid]));
                 "해독".into()
             }
             0x43 => {
                 un.status &= !status::PARALYZE;
+                self.fx_req = Some((44, vec![mid]));
                 "포박 회복".into()
             }
             0x44 => {
                 un.status &= !status::SEAL;
+                self.fx_req = Some((44, vec![mid]));
                 "봉책 회복".into()
             }
             0x45 => {
                 un.status = 0;
+                self.fx_req = Some((44, vec![mid]));
                 "모두 회복".into()
             }
             0x46..=0x4A => {
-                // 무력·지력·통솔·민첩·운 → 공격·정신·방어·순발·사기
+                // 원작 FUN_0041f5d0: 무력·지력·통솔·민첩·운 열매는 기본치(+0x21.., 상한 50 = 표시 100)에 v/2(+1 = 표시 +2)를 올려 성장 등급을 높이고,
+                // 실제 능력치(+0x15.., 상한 255)에도 v/2(+1)를 더하며, 해당 능력 일시 상승 버프(FUN_00441aef)와 MEFF 34..37 연출까지 걸어 줌
                 let k = [0usize, 2, 1, 3, 4][(ty - 0x46) as usize];
-                un.off.stats[k] = (un.off.stats[k] + v as u16).min(255);
-                format!("{}+{v}", ["공격", "방어", "정신", "순발", "사기"][k])
+                let add = (v / 2).max(1);
+                un.off.stats[k] = (un.off.stats[k] + add as u16).min(255);
+                un.off.base[k] = (un.off.base[k].saturating_add(add as u8)).min(50);
+                un.state[k] = match un.state[k] {
+                    0..=2 => 3,
+                    _ => 6,
+                };
+                self.fx_req = Some((Self::stat_fx_id(k as u8, true), vec![mid]));
+                let names = ["무력", "통솔력", "지력", "민첩성", "운"];
+                format!("{}+{v}", names[k])
             }
             0x4B => {
+                // 원작 FUN_0041f929: 경험의 열매는 경험치+100(레벨업)과 함께 HP·MP 도 최대치까지 모두 회복시킴
                 let ups = un.off.gain_exp(&jobs, v as u32);
+                un.max_hp = un.off.hp_max(&items) as i32;
+                un.hp = un.max_hp;
+                un.mp = un.off.mp_max(&items) as i32;
                 if ups > 0 {
                     let lv = un.off.level as i32;
                     self.levelups.push_back((t, lv));
@@ -5801,5 +5844,37 @@ mod tests {
         assert!(!b.strat_cells(caster, 57).contains(&(5, 5)));
         assert!(!b.strat_can_aim(caster, 57, (5, 5)));
         assert!(b.strat_can_aim(caster, 57, (6, 5)));
+    }
+
+    #[test]
+    fn fruits_and_exp_fruit_match_original_mechanics() {
+        let Some(mut b) = test_battle() else { return };
+        let u = spawn(&mut b, 0, Side::Player, 0, 20, 5, 5);
+        b.units[u].off.base = [44, 40, 40, 40, 40]; // 무력 88 (등급 3), 열매 1개 먹으면 45(90, 최고 등급 4!)
+        b.units[u].off.stats[0] = 100;
+        b.units[u].state[0] = 3;
+
+        // 무력의 열매 (item=98, kind=0x46, v=2)
+        b.inventory.push((98, 1));
+        let msg = b.use_tool(0, u);
+        assert_eq!(msg, "무력+2");
+        assert_eq!(b.units[u].off.base[0], 45, "내부 기본치 +1 (= 표시 무력 +2, 성장 등급 상승)");
+        assert_eq!(b.units[u].off.stats[0], 101, "실제 공격력 +1");
+        assert_eq!(b.units[u].state[0], 6, "일시 공격력 상승 버프 부여");
+        assert_eq!(b.fx_req.as_ref().map(|x| x.0), Some(34), "공격력 상승 MEFF 34 요청");
+
+        // 경험의 열매 (item=103, kind=0x4B, v=100): 레벨업 + HP·MP 전회복 + Lv50 사용 불가
+        b.units[u].hp = 10;
+        b.units[u].mp = 3;
+        b.inventory.push((103, 1));
+        assert!(b.tool_refusal(0, u).is_none());
+        b.use_tool(0, u);
+        assert_eq!(b.units[u].off.level, 21);
+        assert_eq!(b.units[u].hp, b.units[u].max_hp, "경험의 열매 사용 시 HP 전회복");
+        assert_eq!(b.units[u].mp, b.units[u].off.mp_max(&b.items) as i32, "경험의 열매 사용 시 MP 전회복");
+
+        b.units[u].off.level = 50;
+        b.inventory.push((103, 1));
+        assert!(b.tool_refusal(0, u).is_some(), "Lv50 부대에는 경험의 열매 사용 불가");
     }
 }
