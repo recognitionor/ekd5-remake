@@ -186,12 +186,29 @@ impl Strategy {
         l != 0 && l <= level && effect(self.id) != Effect::None
     }
 
-    /// 효과 범위 칸 (대상 칸 기준)
+    /// 효과 범위 칸 (대상 칸 기준, 원작 FUN_00437ea6: 0 한 칸, 1 십자 5칸, 2 3×3 9칸, 3 3×3+거리2 십자 13칸, 6 5×5 모서리 제외+거리3 십자 25칸)
     pub fn area_offsets(&self) -> Vec<(i32, i32)> {
         match self.area {
             0 => vec![(0, 0)],
             1 => vec![(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)],
-            _ => (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).collect(),
+            2 => (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).collect(),
+            3 => {
+                let mut v: Vec<(i32, i32)> = (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).collect();
+                v.extend([(2, 0), (-2, 0), (0, 2), (0, -2)]);
+                v
+            }
+            6 => {
+                let mut v = Vec::new();
+                for y in -3i32..=3 {
+                    for x in -3i32..=3 {
+                        if (x.abs() <= 2 && y.abs() <= 2 && (x.abs() < 2 || y.abs() < 2)) || (x == 0 && y.abs() == 3) || (y == 0 && x.abs() == 3) {
+                            v.push((x, y));
+                        }
+                    }
+                }
+                v
+            }
+            _ => vec![(0, 0)],
         }
     }
 }

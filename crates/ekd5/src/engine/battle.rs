@@ -303,8 +303,8 @@ pub struct Battle {
     pub terrain_tab: Rc<Vec<u8>>,
     /// 아이템 표 (DATA.E5[1])
     pub items: Rc<Vec<u8>>,
-    /// 진행 중인 공격 (공격자, 대상, 피해(None=빗나감), 치명타)
-    pub strikes: VecDeque<(usize, usize, Option<i32>, bool)>,
+    /// 진행 중인 물리 공격 타격 대기열 (원작 FUN_00406851: 일제 타격 단위)
+    pub strikes: VecDeque<Strike>,
     /// 책략 표
     pub strategies: Rc<Vec<Strategy>>,
     /// 소지품 (아이템, 레벨) — 전투 끝나면 엔진에 되돌림
@@ -411,8 +411,9 @@ pub struct Battle {
     pub job_names: Rc<Vec<String>>,
     /// 이번 공격 전 공격자 경험치 (부대, 경험치, 레벨)
     atk_exp: Option<(usize, u8, u8)>,
-    /// 타격마다 계산한 경험치 중 가장 큰 값 (부대, 값) — 그 부대의 타격이 끝나면 한 번에 (원작 FUN_00406163 → FUN_00405fcc)
+    /// 타격마다 계산한 경험치·무기 경험치 중 가장 큰 값 (부대, 값) — 그 부대의 타격이 끝나면 한 번에 (원작 FUN_00406163 → FUN_00405fcc)
     strike_exp: Vec<(usize, u32)>,
+    strike_wexp: Vec<(usize, u32)>,
     ai_plan: Option<AiPlan>,
     /// 이번 차례 AI 행동 순서 (원작 FUN_0044fad1)
     ai_order: Vec<usize>,
@@ -428,13 +429,13 @@ pub struct Battle {
     pub no_retire_line: Vec<usize>,
     /// 턴 제한 초과 알림을 했나 (원작 FUN_00450f0b: "전투를 오래 끌었으므로 퇴각하겠습니다." → 조조군 퇴각)
     pub limit_said: bool,
-    /// 맞는 쪽이 원래 보던 방향 (타격 동안 공격자를 봄, 원작 FUN_00405aa4 가 되돌림)
-    def_dir: Option<(usize, u8)>,
+    /// 맞는 쪽들이 원래 보던 방향 (타격 동안 공격자를 봄, 원작 FUN_00405aa4 가 되돌림)
+    def_dirs: Vec<(usize, u8)>,
     /// 회심 기 모으기 진행 (원작 FUN_00404849 단위 8: SE33 + 6단위 동안 점점 밝게), 이번 타격에 했나, 활 부대 8단위 멈춤 진행
     pub charge: Option<u32>,
     charged: bool,
     bow_hold: u32,
-    /// 회심 공격 외침을 할 장수 (원작 FUN_00405aa4: 회심이면 25 %) / 이번 타격은 이미 정함
+    /// 회심 공격 외침을 할 장수 (원작 FUN_005aa4: 회심이면 25 %) / 이번 타격은 이미 정함
     pub shout: Option<usize>,
     /// 도구 쓰기 연출의 아이템 그림 (32×32, 엔진이 넣어 줌)
     pub tool_pic: Option<Rc<Pic>>,
@@ -452,9 +453,26 @@ pub struct Battle {
     /// 사건 조건에 맞은 부대 (원작 0x4c0568 +0 → op3d 0x401), 마지막으로 행동한 부대 (+4 → 0x403, 쓰러뜨린 쪽)
     pub event_unit: Option<usize>,
     pub last_actor: Option<usize>,
-    /// 맞은 부대 위 데미지 숫자 (원작 FUN_00451ad1: 부대, 값, MP 면 true)
-    pub dmg_num: Option<(usize, i32, bool)>,
+    /// 맞은 부대들 위 데미지 숫자 (원작 FUN_00451ad1: 부대, 값, MP 면 true)
+    pub dmg_nums: Vec<(usize, i32, bool)>,
     shout_checked: bool,
+}
+
+/// 물리 타격의 개별 피격 대상 결과 (원작 FUN_00406163 / FUN_00405be9)
+#[derive(Clone, Debug)]
+pub struct StrikeHit {
+    pub target: usize,
+    pub dmg: Option<i32>,
+    pub mp_dmg: bool,
+    pub set_status: u8,
+}
+
+/// 물리 공격 한 번 휘두르기 단위 (주 대상 + 광역 무기·병과 주변 대상들)
+#[derive(Clone, Debug)]
+pub struct Strike {
+    pub attacker: usize,
+    pub targets: Vec<StrikeHit>,
+    pub crit: bool,
 }
 
 /// 컴퓨터 행동 계획
@@ -647,6 +665,7 @@ impl Battle {
             job_names: Rc::new(Vec::new()),
             atk_exp: None,
             strike_exp: Vec::new(),
+            strike_wexp: Vec::new(),
             ai_order: Vec::new(),
             ai_order_side: None,
             ai_dirty: false,
@@ -656,7 +675,7 @@ impl Battle {
             retire_said: Vec::new(),
             no_retire_line: Vec::new(),
             limit_said: false,
-            def_dir: None,
+            def_dirs: Vec::new(),
             charge: None,
             charged: false,
             bow_hold: 0,
@@ -670,7 +689,7 @@ impl Battle {
             item_pic: None,
             event_unit: None,
             last_actor: None,
-            dmg_num: None,
+            dmg_nums: Vec::new(),
             shout_checked: false,
         }
     }
@@ -902,18 +921,15 @@ impl Battle {
         }
     }
 
-    /// 책략 효과 범위 칸 (원작 FUN_00437ea6): 0 한 칸, 1 십자, 2 3×3, 5 시전자→대상 방향으로 대상 칸부터 일직선 6칸 (폭염)
+    /// 책략 효과 범위 칸 (원작 FUN_00437ea6): 0 한 칸, 1 십자, 2 3×3, 3 3×3+거리2 십자, 4 방향으로 한 칸 더, 5 방향으로 5칸 더 (폭염), 6 5×5 모서리 제외+거리3 십자
     fn area_at(&self, u: usize, sid: u8, c: (i32, i32)) -> Vec<(i32, i32)> {
         let Some(st) = self.strat(sid) else { return Vec::new() };
-        if st.area == 5 {
-            let (ux, uy) = (self.units[u].x, self.units[u].y);
-            let (dx, dy) = ((c.0 - ux).signum(), (c.1 - uy).signum());
-            if (dx, dy) == (0, 0) {
-                return vec![c];
-            }
-            return (0..=5).map(|k| (c.0 + dx * k, c.1 + dy * k)).collect();
+        let (ux, uy) = (self.units[u].x, self.units[u].y);
+        let dir = ((c.0 - ux).signum(), (c.1 - uy).signum());
+        if matches!(st.area, 4 | 5) && dir == (0, 0) {
+            return vec![c];
         }
-        st.area_offsets().into_iter().map(|(dx, dy)| (c.0 + dx, c.1 + dy)).collect()
+        Self::area_cells(st.area, c, dir)
     }
 
     /// 칸이 차 있나 (멈출 수 없음): 보이는 부대면 HP 0 이어도 — 쓰러졌지만 사건·퇴각 연출 전인 부대의 칸에
@@ -1184,12 +1200,18 @@ impl Battle {
             4 | 0xD => {
                 if kind == 0xD {
                     o.extend(ortho);
-                    o.extend([(-4, 0), (4, 0), (0, -4), (0, 4)]);
                 }
                 o.extend(diag);
                 o.extend(ring(2));
                 o.extend(ring(3));
                 o.extend([(-2, -2), (2, 2), (2, -2), (-2, 2)]);
+                o.extend([(-4, 0), (4, 0), (0, -4), (0, 4)]);
+            }
+            0xE => o.extend(ring(3)),
+            0xF => {
+                for k in -2..=2 {
+                    o.extend([(k, -3), (k, 3), (3, k), (-3, k)]);
+                }
             }
             5 => {
                 o.extend(ortho);
@@ -1227,7 +1249,7 @@ impl Battle {
         }
     }
 
-    /// 효과 범위 칸 (원작 FUN_00437ea6): 0 한 칸, 1 십자, 2 3×3, 3 3×3+거리2 십자, 4 방향으로 한 칸 더, 5 방향으로 5칸 더, 6 = 3
+    /// 효과 범위 칸 (원작 FUN_00437ea6): 0 한 칸, 1 십자, 2 3×3, 3 3×3+거리2 십자, 4 방향으로 한 칸 더, 5 방향으로 5칸 더, 6 5×5 모서리 제외+거리3 십자
     pub fn area_cells(kind: u8, c: (i32, i32), dir: (i32, i32)) -> Vec<(i32, i32)> {
         let n4 = [(0, -1), (1, 0), (0, 1), (-1, 0)];
         let n8 = [(0, -1), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, 1), (-1, -1)];
@@ -1235,12 +1257,13 @@ impl Battle {
         match kind {
             1 => v.extend(n4.iter().map(|d| (c.0 + d.0, c.1 + d.1))),
             2 => v.extend(n8.iter().map(|d| (c.0 + d.0, c.1 + d.1))),
-            3 | 6 => {
+            3 => {
                 v.extend(n8.iter().map(|d| (c.0 + d.0, c.1 + d.1)));
                 v.extend([(2, 0), (-2, 0), (0, 2), (0, -2)].iter().map(|d| (c.0 + d.0, c.1 + d.1)));
             }
             4 => v.push((c.0 + dir.0, c.1 + dir.1)),
             5 => v.extend((1..=5).map(|k| (c.0 + dir.0 * k, c.1 + dir.1 * k))),
+            6 => v.extend(Self::range_offsets(0xC).into_iter().map(|(dx, dy)| (c.0 + dx, c.1 + dy))),
             _ => {}
         }
         v
@@ -1336,13 +1359,34 @@ impl Battle {
         } else {
             Self::range_offsets(st.range).into_iter().map(|(dx, dy)| (from.0 + dx, from.1 + dy)).collect()
         };
-        if st.target == 1 || st.range == 11 {
+        if (st.target == 1 && sid != 57) || st.range == 11 {
             v.push(from);
         }
         v.retain(|&(x, y)| x >= 0 && y >= 0 && x < self.cols && y < self.rows);
         v.sort();
         v.dedup();
         v
+    }
+
+    /// 그 칸을 책략 주 대상으로 고를 수 있나 (원작 FUN_0045731d + FUN_00422aba):
+    /// 사거리 11(자신·전체·날씨)은 자기 칸, 그 외는 대상 진영의 부대가 실제로 서 있는 칸이어야 함 (회귀는 자기 자신 제외)
+    fn strat_can_aim(&self, u: usize, sid: u8, cell: (i32, i32)) -> bool {
+        let Some(st) = self.strat(sid) else { return false };
+        if st.range == 11 {
+            return cell == (self.units[u].x, self.units[u].y) && (matches!(sid, 58..=60) || !self.strat_victims(u, sid, cell).is_empty());
+        }
+        let Some(t) = self.at(cell.0, cell.1) else { return false };
+        let hostile = self.units[t].side.hostile(self.units[u].side);
+        if (st.target == 0) != hostile {
+            return false;
+        }
+        if sid == 57 && t == u {
+            return false;
+        }
+        if !strategy::terrain_ok(sid, self.terr(cell.0, cell.1)) {
+            return false;
+        }
+        !self.strat_victims(u, sid, cell).is_empty()
     }
 
     /// 그 칸에 책략을 쓰면 영향받는 부대들
@@ -1481,7 +1525,7 @@ impl Battle {
                         r = r.saturating_sub(v as u32);
                     }
                 }
-                // 낙뢰(0x14)는 병과 12 가 쓰면 1.5배
+                // 유혹(0x14)은 무희계(병과 12)가 쓰면 명중률 1.5배
                 let r = r * strategy::rate_scale(sid) / 100;
                 if sid == 0x14 && self.units[a].job / 3 == 12 && self.units[a].job < 0x27 { (r * 3 / 2).min(100) } else { r }
             }
@@ -1501,15 +1545,9 @@ impl Battle {
         }
     }
 
-    /// 책략 위력 보정 (원작 FUN_0043e0ba): 낙뢰 (0x14) 를 무희계 (병종 12) 가 쓰면 피해 2배 (명중 1.5배와 따로)
-    fn boost_power(&self, u: usize, sid: u8, pw: u32) -> u32 {
-        let j = self.units[u].job;
-        if sid == 0x14 && j < 0x27 && j / 3 == 12 { pw * 2 } else { pw }
-    }
-
     /// 책략 피해 (원작 FUN_0043e0ba)
-    fn strat_damage(&mut self, a: usize, d: usize, pw: u32, cat: u8) -> i32 {
-        let v = self.strat_damage_base(a, d, pw, cat);
+    fn strat_damage(&mut self, a: usize, d: usize, sid: u8, pw: u32, cat: u8) -> i32 {
+        let v = self.strat_damage_base(a, d, sid, pw, cat);
         let r = self.rand(7) as u32;
         let mut v = if r < 3 { v.saturating_sub(r) } else { v - 2 + r };
         if self.cheat {
@@ -1518,8 +1556,8 @@ impl Battle {
         (v.max(1) as i32).min(self.units[d].hp.max(0))
     }
 
-    /// 책략 피해, 난수 빼고 (원작 FUN_0043e0ba)
-    fn strat_damage_base(&self, a: usize, d: usize, pw: u32, cat: u8) -> u32 {
+    /// 책략 피해, 난수 빼고 (원작 FUN_0043e0ba: 기본값 × 위력/10 → 병과 약점 → 무희계 유혹(0x14) ×2 → 부채·백은갑옷)
+    fn strat_damage_base(&self, a: usize, d: usize, sid: u8, pw: u32, cat: u8) -> u32 {
         let (ia, id) = (self.val(a, 2), self.val(d, 2));
         let mut v = self.units[a].level.max(1) as u32 + 25;
         if ia < id {
@@ -1532,6 +1570,9 @@ impl Battle {
             0x27 | 0x2A | 0x2B => v = v * 11 / 10,
             0x31 | 0x32 => v = v * 13 / 10,
             _ => {}
+        }
+        if sid == 0x14 && self.units[a].job < 0x27 && self.units[a].job / 3 == 12 {
+            v <<= 1;
         }
         // 오화신염선('/') 불 계통, 파초선('0') 바람 계통 +특수치 %, 백은갑옷(';') −특수치 % (원작 FUN_0043e0ba)
         if cat == 0 {
@@ -1591,6 +1632,9 @@ impl Battle {
                     self.post_fx.push((f, vec![self.weather_fx_at()]));
                 }
                 out.push((pos(self, u), WEATHER_NAME[self.weather() as usize].to_string()));
+            }
+            if self.weapon_stat(u) == Some(2) {
+                self.gear_exp(u, 0, 2);
             }
             self.strat_exp(u, 20);
             return out;
@@ -1741,19 +1785,17 @@ impl Battle {
         let hostile = self.units[t].side.hostile(self.units[u].side);
         let small = self.small_exp(u, t);
         let hp0 = self.units[t].hp;
-        // 성공 판정 (FUN_0043d5c0 → FUN_0043d84f). 기합·명상·패기·팔진도·현무는 판정 없음
-        let free = matches!(sid, 0x26 | 61 | 62 | 63 | 66);
+        // 성공 판정 (FUN_0043d5c0 → FUN_0043d84f). 기합·명상·패기·팔진도·현무는 판정 없음 (팔진도 독 피해는 0x21 로 판정)
         let cheat = self.cheat && self.units[u].side != Side::Enemy;
-        let roll = |b: &mut Self, rs: u8| free || cheat || (b.rand(100) as u32) < b.strat_rate_for(u, t, rs);
+        let roll = |b: &mut Self, rs: u8| matches!(rs, 0x26 | 61 | 62 | 63 | 66) || cheat || (b.rand(100) as u32) < b.strat_rate_for(u, t, rs);
         let mut dmg = 0;
         let mut fx = None;
         let fail = "실패".to_string();
         let text = match eff {
             // 피해 (FUN_004257d6 → FUN_0043e0ba: 판정에 실패하면 0 → 실패 연출)
             Effect::Damage(pw) => {
-                let pw = self.boost_power(u, sid, pw);
                 if sid == 0x26 || roll(self, sid) {
-                    dmg = self.strat_damage(u, t, pw, cat);
+                    dmg = self.strat_damage(u, t, sid, pw, cat);
                 }
                 if dmg > 0 { format!("{dmg}") } else { fx = Some(45); fail }
             }
@@ -1764,15 +1806,21 @@ impl Battle {
                 if dmg > 0 { format!("{dmg}") } else { fx = Some(45); fail }
             }
             Effect::MpDamage(pw) => {
-                let m = if roll(self, sid) { self.strat_damage(u, t, pw, cat).max(1).min(self.units[t].mp) } else { 0 };
+                let m = if roll(self, sid) { self.strat_damage(u, t, sid, pw, cat).max(1).min(self.units[t].mp) } else { 0 };
                 self.units[t].mp -= m;
+                // 첩보(0x16): 빼앗은 MP 만큼 시전자 MP 회복 (원작 FUN_004255a5)
+                if sid == 0x16 && m > 0 && u != t {
+                    let mp_max = self.units[u].off.mp_max(&self.items) as i32;
+                    let gain = m.min(mp_max - self.units[u].mp).max(0);
+                    self.units[u].mp += gain;
+                }
                 if m > 0 { format!("MP-{m}") } else { fx = Some(45); fail }
             }
             // 상태이상 (FUN_00425be1): 피해(위력 있으면, 따로 판정)와 상태 판정이 따로. 상태는 피해로 쓰러지지 않을 때만
             Effect::Status(bit, pw) => {
                 let rs = if sid == 0x26 { 0x21 } else { sid };
                 if pw > 0 && roll(self, rs) {
-                    dmg = self.strat_damage(u, t, pw, cat);
+                    dmg = self.strat_damage(u, t, rs, pw, cat);
                 }
                 let ok = sid == 0x26 || roll(self, sid);
                 let mut txt = if dmg > 0 { format!("{dmg}") } else { String::new() };
@@ -1873,6 +1921,11 @@ impl Battle {
         };
         if dmg > 0 {
             self.units[t].hp -= dmg.min(self.units[t].hp.max(0));
+            // 유혹(0x14): 적에게 준 피해만큼 시전자 HP 흡수 (원작 FUN_004255a5)
+            if sid == 0x14 && u != t {
+                let gain = dmg.min(self.units[u].max_hp - self.units[u].hp).max(0);
+                self.units[u].hp += gain;
+            }
             if hostile {
                 // 맞은 쪽 방어구 경험치: 시전자 레벨이 낮으면 3, 아니면 4
                 let k = if self.units[u].level < self.units[t].level { 3 } else { 4 };
@@ -1895,7 +1948,7 @@ impl Battle {
     pub fn cast_step(&mut self, u: usize, sid: u8, cell: (i32, i32), t: u32) -> bool {
         if t == 0 {
             self.units[u].pose = Some(6);
-            self.cast_fx = self.strat(sid).map(|s| s.area_offsets().into_iter().map(|(dx, dy)| (cell.0 + dx, cell.1 + dy)).collect()).unwrap_or_default();
+            self.cast_fx = self.strat_area_cells(u, sid, cell);
             let name = self.strat(sid).map(|s| s.name.clone()).unwrap_or_default();
             self.cast_log.push(name.clone());
             self.message = Some((name, 40));
@@ -2020,18 +2073,22 @@ impl Battle {
         // 시전자가 대상이면 (명상·자기 회복) MP 소모를 빼고 바뀐 값을 창으로
         let mut before = before;
         before[u].1 -= cost;
-        // 맞는 순간 대상 칸에 양 (HP 변화, 없으면 MP 변화)
+        // 맞는 순간 대상 칸에 양 (HP 변화, 없으면 MP 변화; 유혹·첩보 흡수분은 대상 피해 뒤에 창으로 표시)
         self.cast_nums = (0..self.units.len())
             .filter_map(|i| {
+                if i == u && matches!(sid, 0x14 | 0x16) {
+                    return None;
+                }
                 let b = before.get(i)?;
                 let (dh, dm) = (self.units[i].hp.max(0) - b.0.max(0), self.units[i].mp - b.1);
                 let v = if dh != 0 { dh } else { dm };
                 (v != 0).then_some((i, v.abs()))
             })
             .collect();
-        // 값이 바뀐 부대마다 창 (원작 FUN_00424b40: 대상마다 피해 창 → 콩주머니 자동 사용)
-        // 시전자의 MP 소모는 창으로 안 띄움 (원작은 대상만)
-        let changed: Vec<usize> = (0..self.units.len()).filter(|&i| before.get(i).is_some_and(|b| *b != (self.units[i].hp, self.units[i].mp))).collect();
+        // 값이 바뀐 대상 부대마다 창 (원작 FUN_00424b40: 대상마다 피해 창 → 콩주머니 자동 사용)
+        let changed: Vec<usize> = (0..self.units.len())
+            .filter(|&i| i != u && before.get(i).is_some_and(|b| *b != (self.units[i].hp, self.units[i].mp)))
+            .collect();
         for &i in &changed {
             let hp_hit = self.units[i].hp.max(0);
             let mp_hit = self.units[i].mp;
@@ -2041,13 +2098,26 @@ impl Battle {
             w.after_bean = bean;
             self.dmg_queue.push_back(w);
         }
-        // 시전자(조조군) 경험치 창 (원작 FUN_004255a5 → FUN_00452964): 대상 창들 다음에
-        let caster_win = (self.units[u].side == Side::Player && (self.units[u].off.exp, self.units[u].off.level) != (ex0, lv0)).then(|| {
+        // 시전자 창 (원작 FUN_004255a5 → FUN_00452964): 유혹·첩보·명상·자기 회복 등으로 HP/MP 가 바뀌었거나 조조군 경험치가 올랐을 때 대상 창들 다음에 한 번에 표시
+        let caster_changed = before.get(u).is_some_and(|b| *b != (self.units[u].hp, self.units[u].mp));
+        let caster_exp = self.units[u].side == Side::Player && (self.units[u].off.exp, self.units[u].off.level) != (ex0, lv0);
+        let caster_win = (caster_changed || caster_exp).then(|| {
+            let hp_u = self.units[u].hp.max(0);
+            let mp_u = self.units[u].mp;
+            let bean = if self.units[u].hp < before[u].0 && self.units[u].hp > 0 && sid != 62 { self.trigger_bean(u) } else { None };
             let un = &self.units[u];
-            let to = if un.off.level > lv0 { 100 } else { un.off.exp as i32 };
-            self.make_dmg_win(u, (un.hp, un.hp), (un.mp, un.mp), (ex0 as i32, to))
+            let ex_pair = if caster_exp {
+                let to = if un.off.level > lv0 { 100 } else { un.off.exp.min(100) as i32 };
+                (ex0.min(100) as i32, to)
+            } else {
+                let ex = un.off.exp.min(100) as i32;
+                (ex, ex)
+            };
+            let mut w = self.make_dmg_win(u, (before[u].0, hp_u), (before[u].1, mp_u), ex_pair);
+            w.after_bean = bean;
+            w
         });
-        if !changed.is_empty() {
+        if !changed.is_empty() || caster_changed {
             self.dmg_queue.extend(caster_win);
             // 창은 연출이 끝난 뒤 (원작: 연출 → FUN_00452964)
             // 효과 없음·빗나감 같은 글은 그대로 띄움
@@ -2429,12 +2499,12 @@ impl Battle {
     }
 
     /// 명중률 (원작 FUN_0043d61d, 순발력 비교)
-    fn hit_rate(&self, a: usize, d: usize) -> u32 {
+    fn hit_rate_st(&self, a: usize, d: usize, d_status: u8) -> u32 {
         // 거울갑옷('8') 은 원거리(그룹 2·4·5) 공격을 안 맞음 (혼란해도), 그다음 혼란한 상대는 반드시 맞음
         if self.sp(d, 0x38).is_some() && matches!(self.group(a), 2 | 4 | 5) {
             return 0;
         }
-        if self.units[d].status & status::CONFUSE != 0 {
+        if d_status & status::CONFUSE != 0 {
             return 100;
         }
         let mut r = self.hit_rate_base(a, d);
@@ -2462,21 +2532,52 @@ impl Battle {
         }
     }
 
-    /// 공격 한 번 결과 (명중, 치명타 ×1.5, 연속 공격, 범위 공격, 반격 — 원작 FUN_00406163 / FUN_004066fa)
+    /// 공격 한 번 결과 (명중, 치명타 ×1.5, 연속 공격, 범위 공격, 반격 — 원작 FUN_00406851 / FUN_00406163 / FUN_00405be9 / FUN_004066fa)
     fn resolve(&mut self, a: usize, d: usize) {
         self.last_actor = Some(a);
         self.strikes.clear();
         let mut hp: std::collections::HashMap<usize, i32> = self.units.iter().enumerate().map(|(i, u)| (i, u.hp)).collect();
         let mut mp: std::collections::HashMap<usize, i32> = self.units.iter().enumerate().map(|(i, u)| (i, u.mp)).collect();
+        let mut st_map: std::collections::HashMap<usize, u8> = self.units.iter().enumerate().map(|(i, u)| (i, u.status)).collect();
         let mut beans_left = self.inventory.iter().filter(|it| it.0 == 87).count();
-        let strike = |b: &mut Self, x: usize, y: usize, counter: bool, crit_ok: bool, second: bool, hp: &mut std::collections::HashMap<usize, i32>, mp: &mut std::collections::HashMap<usize, i32>, beans_left: &mut usize| {
-            let hit = (b.rand(100) as u32) < b.hit_rate(x, y) || b.cheat && b.units[x].side != Side::Enemy;
-            // 원작 FUN_00406163: 명중 여부와 무관하게 대상이 살아 있으면 회심 판정 먼저 수행 (옥새 ')' 는 빗나가도 100% 회심 기 모으기 연출·막기 소리 SE31)
+        let roll_status = |b: &mut Self, x: usize| -> u8 {
+            let mut bits = 0u8;
+            for (code, bit) in [(0x23u8, status::CONFUSE), (0x24, status::POISON), (0x25, status::PARALYZE), (0x26, status::SEAL)] {
+                if b.sp(x, code).is_some() {
+                    bits |= bit;
+                }
+            }
+            let job_bit = match b.units[x].job {
+                0x32 => Some(status::CONFUSE),
+                0x31 => Some(status::POISON),
+                0x2A => Some(status::PARALYZE),
+                _ => None,
+            };
+            if let Some(bit) = job_bit {
+                if b.rand(100) < 60 {
+                    bits |= bit;
+                }
+            }
+            bits
+        };
+        let strike_one = |b: &mut Self,
+                          x: usize,
+                          y: usize,
+                          counter: bool,
+                          crit_ok: bool,
+                          second: bool,
+                          hp: &mut std::collections::HashMap<usize, i32>,
+                          mp: &mut std::collections::HashMap<usize, i32>,
+                          st_map: &mut std::collections::HashMap<usize, u8>,
+                          beans_left: &mut usize|
+         -> (StrikeHit, bool) {
+            let cur_st = st_map.get(&y).copied().unwrap_or(0);
+            let hit = (b.rand(100) as u32) < b.hit_rate_st(x, y, cur_st) || b.cheat && b.units[x].side != Side::Enemy;
+            // 원작 FUN_00406163: 명중 여부와 무관하게 주 대상이 살아 있으면 회심 판정 먼저 수행 (옥새 ')' 는 빗나가도 100% 회심 기 모으기 연출·막기 소리 SE31)
             let rate = if b.sp(x, 0x29).is_some() { 100 } else { Self::ratio_curve(b.val(x, 4), b.val(y, 4)) };
             let crit = crit_ok && *hp.get(&y).unwrap_or(&0) > 0 && (b.rand(100) as u32) < rate;
             if !hit {
-                b.strikes.push_back((x, y, None, crit));
-                return;
+                return (StrikeHit { target: y, dmg: None, mp_dmg: false, set_status: 0 }, crit);
             }
             let mut dmg = b.damage(x, y, counter);
             if crit {
@@ -2492,14 +2593,19 @@ impl Battle {
             if b.sp(y, 0x3C).is_some() && m > 0 {
                 let md = dmg.min(m).max(0);
                 mp.insert(y, m - md);
-                b.strikes.push_back((x, y, Some(md), crit));
-                return;
+                // 원작 FUN_00405be9: 실제 피해(HP 또는 MP)가 들어가고 대상이 살아 있을 때만 무기·병과 상태이상 발동
+                let set_status = if md > 0 && *hp.get(&y).unwrap_or(&0) > 0 { roll_status(b, x) } else { 0 };
+                if set_status != 0 {
+                    *st_map.entry(y).or_insert(0) |= set_status;
+                }
+                return (StrikeHit { target: y, dmg: Some(md), mp_dmg: true, set_status }, crit);
             }
             let h = hp.entry(y).or_insert(0);
             let dmg = dmg.min(*h).max(0);
             *h -= dmg;
+            let alive = *h > 0;
             // 콩주머니('>'): HP 피해를 받고 살아 있으면 다음 타격·반격 전에 회복의 콩(+30) 자동 반영 (원작 FUN_00406851 → FUN_00405be9)
-            if dmg > 0 && *h > 0 && b.sp(y, 0x3E).is_some() && *h < b.units[y].max_hp {
+            if dmg > 0 && alive && b.sp(y, 0x3E).is_some() && *h < b.units[y].max_hp {
                 let free = b.units[y].side != Side::Player;
                 if free || *beans_left > 0 {
                     if !free {
@@ -2508,11 +2614,23 @@ impl Battle {
                     *h = (*h + 30).min(b.units[y].max_hp);
                 }
             }
-            b.strikes.push_back((x, y, Some(dmg), crit));
+            let set_status = if dmg > 0 && alive { roll_status(b, x) } else { 0 };
+            if set_status != 0 {
+                *st_map.entry(y).or_insert(0) |= set_status;
+            }
+            (StrikeHit { target: y, dmg: Some(dmg), mp_dmg: false, set_status }, crit)
         };
-        // 원작 FUN_00406851: 공격마다 대상 목록 (주 대상 + 범위 무기의 둘레 적, FUN_0040655c → FUN_004386ce) 을 만들고,
-        // 타격 (FUN_00406163) 마다 목록 전체를 침 — 연속 공격 두 번째도 둘레까지, 반격도 반격하는 쪽 무기 범위로. 회심은 주 대상만
-        let volley = |b: &mut Self, x: usize, y: usize, counter: bool, second: bool, hp: &mut std::collections::HashMap<usize, i32>, mp: &mut std::collections::HashMap<usize, i32>, beans_left: &mut usize| {
+        // 원작 FUN_00406851: 일제 타격마다 공격자는 한 번만 휘두르고 (FUN_00405aa4), 주 대상 + 범위 무기·병과(사모·중포차·벽력차·맹호대)
+        // 주변 대상들을 한 묶음(Strike)으로 처리. 타격 직후 상태이상(유성추 혼란 등)이 즉시 반영되어 2타 명중률 및 반격 불가 판정에 적용됨
+        let volley = |b: &mut Self,
+                      x: usize,
+                      y: usize,
+                      counter: bool,
+                      second: bool,
+                      hp: &mut std::collections::HashMap<usize, i32>,
+                      mp: &mut std::collections::HashMap<usize, i32>,
+                      st_map: &mut std::collections::HashMap<usize, u8>,
+                      beans_left: &mut usize| {
             let (xx, xy, yx, yy) = (b.units[x].x, b.units[x].y, b.units[y].x, b.units[y].y);
             let kind = b.splash_kind(x);
             let side = b.units[x].side;
@@ -2524,55 +2642,45 @@ impl Battle {
                     }
                 }
             }
+            let mut targets = Vec::with_capacity(ts.len());
+            let mut crit0 = false;
             for (k, t) in ts.into_iter().enumerate() {
-                strike(b, x, t, counter, k == 0, second, hp, mp, beans_left);
+                let (hit, crit) = strike_one(b, x, t, counter, k == 0, second, hp, mp, st_map, beans_left);
+                if k == 0 {
+                    crit0 = crit;
+                }
+                targets.push(hit);
+            }
+            if !targets.is_empty() {
+                b.strikes.push_back(Strike { attacker: x, targets, crit: crit0 });
             }
         };
-        volley(self, a, d, false, false, &mut hp, &mut mp, &mut beans_left);
+        volley(self, a, d, false, false, &mut hp, &mut mp, &mut st_map, &mut beans_left);
         if hp[&d] > 0 && (self.rand(100) as u32) < Self::ratio_curve(self.val(a, 3), self.val(d, 3)) {
-            volley(self, a, d, false, true, &mut hp, &mut mp, &mut beans_left);
+            volley(self, a, d, false, true, &mut hp, &mut mp, &mut st_map, &mut beans_left);
         }
-        // 반격 (원작 FUN_004066fa): 맞은 쪽 x 가 친 쪽 y 에게 — 둘 다 살아 있고, x 가 혼란이 아니고, y 가 청룡언월도(',') 가 아니고, 사거리 안.
-        // 반격 반격 (자웅일대검·쌍편 '('): 반격을 맞은 쪽이 그 무기를 들었으면 반격에 다시 반격 (원작은 반격 뒤 같은 함수를 한 번 더 —
-        // 두 번째는 맞은 쪽이 '(' 일 때만, 세 번째는 없음). 전에는 '(' 를 든 쪽이 반격을 두 번 하던 것
+        // 반격 (원작 FUN_004066fa): 맞은 쪽 x 가 친 쪽 y 에게 — 둘 다 살아 있고, x 가 혼란이 아니고(이번 공격에 유성추·인형으로 걸린 혼란 포함),
+        // y 가 청룡언월도(',') 가 아니고, 사거리 안. 자웅일대검·쌍편('(')은 반격을 받았을 때 다시 반격
         let (ax, ay, dx, dy) = (self.units[a].x, self.units[a].y, self.units[d].x, self.units[d].y);
-        let can_counter = |b: &Self, x: usize, y: usize, (xx, xy): (i32, i32), (yx, yy): (i32, i32), hp: &std::collections::HashMap<usize, i32>| {
-            hp[&x] > 0 && hp[&y] > 0 && b.units[x].status & status::CONFUSE == 0 && b.sp(y, 0x2C).is_none() && b.in_range(x, (xx, xy), (yx, yy))
+        let can_counter = |b: &Self,
+                           x: usize,
+                           y: usize,
+                           (xx, xy): (i32, i32),
+                           (yx, yy): (i32, i32),
+                           hp: &std::collections::HashMap<usize, i32>,
+                           st_map: &std::collections::HashMap<usize, u8>| {
+            hp[&x] > 0
+                && hp[&y] > 0
+                && st_map.get(&x).copied().unwrap_or(0) & status::CONFUSE == 0
+                && b.sp(y, 0x2C).is_none()
+                && b.in_range(x, (xx, xy), (yx, yy))
         };
-        if can_counter(self, d, a, (dx, dy), (ax, ay), &hp) {
-            volley(self, d, a, true, false, &mut hp, &mut mp, &mut beans_left);
-            if self.sp(a, 0x28).is_some() && can_counter(self, a, d, (ax, ay), (dx, dy), &hp) {
-                volley(self, a, d, true, false, &mut hp, &mut mp, &mut beans_left);
+        if can_counter(self, d, a, (dx, dy), (ax, ay), &hp, &st_map) {
+            volley(self, d, a, true, false, &mut hp, &mut mp, &mut st_map, &mut beans_left);
+            if self.sp(a, 0x28).is_some() && can_counter(self, a, d, (ax, ay), (dx, dy), &hp, &st_map) {
+                volley(self, a, d, true, false, &mut hp, &mut mp, &mut st_map, &mut beans_left);
             }
         }
-    }
-
-    /// 맞은 뒤 장비·직업 효과 (원작 FUN_00405be9): 유성추·금화관포·여포궁·이광궁 = 혼란·독·포박·봉책,
-    /// 직업 0x32/0x31/0x2A 는 60 % 로 혼란/독/포박. 콩주머니('>') 는 회복의 콩으로 30 회복 예약 정보 반환
-    fn after_hit(&mut self, x: usize, y: usize, hp_hit: bool) -> Option<(usize, i32, i32)> {
-        if self.units[y].hp <= 0 {
-            return None;
-        }
-        for (code, bit) in [(0x23u8, status::CONFUSE), (0x24, status::POISON), (0x25, status::PARALYZE), (0x26, status::SEAL)] {
-            if self.sp(x, code).is_some() {
-                self.units[y].status |= bit;
-            }
-        }
-        let job_bit = match self.units[x].job {
-            0x32 => Some(status::CONFUSE),
-            0x31 => Some(status::POISON),
-            0x2A => Some(status::PARALYZE),
-            _ => None,
-        };
-        if let Some(bit) = job_bit {
-            if self.rand(100) < 60 {
-                self.units[y].status |= bit;
-            }
-        }
-        if hp_hit {
-            return self.trigger_bean(y);
-        }
-        None
     }
 
     /// 콩주머니 ('>', 원작 FUN_00405be9 물리 / FUN_00424b40 책략 → FUN_004201f7 → FUN_0041f22f → FUN_0041ecb2):
@@ -3160,8 +3268,9 @@ impl Battle {
                     self.phase = Phase::StratList { unit, from, list };
                 } else if let Some(c) = tapped {
                     // 범위 책략은 먼저 누른 칸에 효과 범위를 보여 주고, 같은 칸을 다시 누르면 시전 (마우스는 올려 두면 보임)
+                    // 원작 FUN_0045731d + FUN_00422aba: 주 대상 칸에는 반드시 대상 진영 부대가 있어야 함 (사거리 11 제외)
                     let wide = self.strat_area_cells(unit, sid, c).len() > 1;
-                    if !cells.contains(&c) || self.strat_victims(unit, sid, c).is_empty() {
+                    if !cells.contains(&c) || !self.strat_can_aim(unit, sid, c) {
                         self.message = Some(("대상이 없습니다".into(), 40));
                         self.strat_aim = None;
                     } else if wide && self.strat_aim != Some(c) && !inp.hover {
@@ -3171,8 +3280,11 @@ impl Battle {
                         self.phase = Phase::Cast { unit, sid, cell: c, t: 0 };
                     }
                 } else if inp.hover {
-                    // 마우스: 올린 칸
-                    self.strat_aim = inp.mouse.map(|(mx, my)| self.cell_at_screen(mx, my)).filter(|c| cells.contains(c));
+                    // 마우스: 대상이 될 수 있는 부대 위에 올렸을 때만 효과 범위 표시 (원작 FUN_00456189)
+                    self.strat_aim = inp
+                        .mouse
+                        .map(|(mx, my)| self.cell_at_screen(mx, my))
+                        .filter(|c| cells.contains(c) && self.strat_can_aim(unit, sid, *c));
                 }
             }
             Phase::Cast { unit, sid, cell, t } => {
@@ -3440,7 +3552,7 @@ impl Battle {
     }
 
 
-    /// 공격 연출 (한 번에 한 타격씩, 18틱). 끝나면 true
+    /// 공격 연출 (원작 FUN_00405aa4 + FUN_00404849 + FUN_004044e6 + FUN_00405be9). 끝나면 true
     pub fn attack_step(&mut self, a: usize, d: usize, t: u32) -> bool {
         if t == 0 {
             self.resolve(a, d);
@@ -3448,6 +3560,7 @@ impl Battle {
             self.killed_by = None;
             self.chained = false;
             self.pending_flush = None;
+            self.dmg_nums.clear();
             self.atk_exp = (self.units[a].side == Side::Player).then(|| (a, self.units[a].off.exp, self.units[a].off.level));
         }
         if let Phase::Attack { t: tt, .. } = &mut self.phase {
@@ -3456,22 +3569,55 @@ impl Battle {
         if self.step_bean_anim() {
             return false;
         }
-        if let Some(fx_u) = self.pending_flush.take() {
-            self.flush_exp(fx_u);
+        // 광역 물리 공격(사모·중포차 등)의 대상별 피해 창·콩주머니 및 공격자 경험치 창 대기열을 차례로 진행
+        if self.strike_t == 0 {
+            if self.dmg_win.is_some() {
+                if self.dmg_win.as_ref().is_some_and(|w| w.t < 40) {
+                    return false;
+                }
+                let bean_after = self.dmg_win.as_mut().and_then(|w| w.after_bean.take());
+                self.dmg_win = None;
+                if let Some(bean) = bean_after {
+                    self.bean_queue.push_back(bean);
+                    let _ = self.step_bean_anim();
+                    return false;
+                }
+            }
+            if let Some(next_w) = self.dmg_queue.pop_front() {
+                let (wx, wy) = (self.units[next_w.u].x, self.units[next_w.u].y);
+                if wx * CELL < self.cam.0 + 48 || wx * CELL > self.cam.0 + 544 || wy * CELL < self.cam.1 + TOP_BAR + 24 || wy * CELL > self.cam.1 + 384 {
+                    self.focus(wx, wy);
+                }
+                self.dmg_win = Some(next_w);
+                return false;
+            }
+            if let Some(fx_u) = self.pending_flush.take() {
+                self.flush_exp(fx_u);
+                if let Some(next_w) = self.dmg_queue.pop_front() {
+                    self.dmg_win = Some(next_w);
+                    return false;
+                }
+            }
         }
-        if let Some(&(x, y, dmg, true)) = self.strikes.front() {
+        if let Some(strike) = self.strikes.front().cloned() {
+            let x = strike.attacker;
+            let Some(first) = strike.targets.first() else {
+                self.strikes.pop_front();
+                return false;
+            };
+            let y0 = first.target;
+            let crit = strike.crit;
+            let multi = strike.targets.len() > 1;
             // 회심 공격 외침 (원작 FUN_00405aa4 → FUN_0040c4b2): 타격 전에 25 % 로 대사 (빗나가도 회심 판정이면 발동)
-            if self.strike_t == 0 && x != y && dmg != Some(-1) && !self.shout_checked {
+            if self.strike_t == 0 && crit && !self.shout_checked {
                 self.shout_checked = true;
                 if self.rand(100) < 25 {
                     self.shout = Some(self.units[x].person);
                     return false;
                 }
             }
-        }
-        if let Some(&(x, y, dmg, crit)) = self.strikes.front() {
             // 원작 단위 8 (12틱): 회심이면 기 모으기 6단위 (9틱, SE33), 활·궁기병(그룹 2·4)은 그다음 8단위 (12틱) 멈춤
-            if self.strike_t == 12 && x != y {
+            if self.strike_t == 12 {
                 if crit && !self.charged {
                     self.charged = true;
                     self.charge = Some(0);
@@ -3497,141 +3643,186 @@ impl Battle {
                 self.charged = false;
                 self.charge = None;
                 self.bow_hold = 0;
-                let (ux, uy, vx, vy) = (self.units[x].x, self.units[x].y, self.units[y].x, self.units[y].y);
+                self.dmg_nums.clear();
+                let (ux, uy, vx, vy) = (self.units[x].x, self.units[x].y, self.units[y0].x, self.units[y0].y);
                 self.units[x].dir = if (vx - ux).abs() > (vy - uy).abs() { if vx < ux { 2 } else { 3 } } else if vy < uy { 1 } else { 0 };
                 self.units[x].pose = Some(6);
-                // 맞는 쪽은 공격자를 봄 (원작 FUN_004379c9, 끝나면 FUN_004069f0 으로 되돌림)
-                if x != y {
-                    self.def_dir = Some((y, self.units[y].dir));
-                    self.units[y].dir = match self.units[x].dir {
-                        0 => 1,
-                        1 => 0,
-                        2 => 3,
-                        _ => 2,
-                    };
+                // 맞는 쪽들은 공격자를 봄 (원작 FUN_004379c9 / FUN_004040e5, 끝나면 되돌림)
+                self.def_dirs.clear();
+                let face_atk = match self.units[x].dir {
+                    0 => 1,
+                    1 => 0,
+                    2 => 3,
+                    _ => 2,
+                };
+                for hit in &strike.targets {
+                    let yt = hit.target;
+                    self.def_dirs.push((yt, self.units[yt].dir));
+                    self.units[yt].dir = face_atk;
                 }
-                let m = format!("@공격 {}→{}", self.units[x].person, self.units[y].person);
+                let tids: Vec<String> = strike.targets.iter().map(|h| self.units[h.target].person.to_string()).collect();
+                let m = format!("@공격 {}→{}", self.units[x].person, tids.join(","));
                 self.cast_log.push(m);
             }
-            // 원작 FUN_00404849 시간표 (단위 1/20 초 = 1.5틱): 2 휘두르기 소리·첫 장, 8 둘째 장, 12 셋째 장, 13 넷째 장·맞음, 27 끝
+            // 원작 FUN_00404849 시간표 (단위 1/20 초 = 1.5틱): 공격자는 일제 타격당 단 한 번만 휘두름
             if st == 3 {
-                // 휘두르는 소리 (원작 FUN_00404849: 그룹 0,1,7,9,10,14,15,18 → 34, 2·4 → 37, 그 외 32)
                 let g = self.group(x);
                 let se = if matches!(g, 0 | 1 | 7 | 9 | 10 | 14 | 15 | 18) { 0x22 } else if matches!(g, 2 | 4) { 0x25 } else { 0x20 };
                 self.sounds.push(format!("SE{se:02}.WAV"));
             }
-            if st == 20 {
-                let (vx, vy) = (self.units[y].x, self.units[y].y);
-                let before = (self.units[y].hp, self.units[y].mp, self.units[y].off.exp as i32);
-                let mut hp_after_hit = self.units[y].hp;
-                let mut bean_after = None;
-                // 장비 경험치: 공격자 무기 (공격 무기만, 빗나감 1 / 상대 레벨이 낮으면 2 / 3), 맞은 쪽 방어구 (빗나감 1 / 공격자 레벨이 낮으면 3 / 4)
-                let (lx, ly) = (self.units[x].level, self.units[y].level);
-                if self.weapon_stat(x) == Some(0) {
-                    self.gear_exp(x, 0, if dmg.is_none() { 1 } else if ly < lx { 2 } else { 3 });
-                }
-                self.gear_exp(y, 1, if dmg.is_none() { 1 } else if lx < ly { 3 } else { 4 });
-                // 맞는 소리 (원작 FUN_004044e6: 피해 없음 30, 맞음 35, 치명이면 +1)
-                self.sounds.push(format!("SE{:02}.WAV", if dmg.is_some() { 35 } else { 30 } + crit as u32));
-                // 피해가 없으면 막는 자세 (원작 FUN_004040e5: UNIT_SPC 0-2), 있으면 맞는 자세 (SPC 3)
-                if x != y && matches!(dmg, None | Some(0)) {
-                    self.units[y].pose = Some(2);
-                }
-                let text = match dmg {
-                    None => "빗나감".to_string(),
-                    Some(v) if self.sp(y, 0x3C).is_some() && self.units[y].mp > 0 => {
-                        // 용린갑옷: MP 로 받음
-                        let m = v.min(self.units[y].mp);
-                        self.units[y].mp -= m;
-                        hp_after_hit = self.units[y].hp;
-                        self.units[y].pose = Some(9);
-                        // 원작 FUN_00405be9: MP 로 받은 피해에도 상태이상 무기는 걸림 (콩주머니는 HP 피해일 때만)
-                        if m > 0 {
-                            let _ = self.after_hit(x, y, false);
+            // 주 대상은 st=20 피격·st=26 숫자 표시 (원작 단위 13·17), 주변 대상들은 이어서 4틱 간격으로 피격·숫자 표시 (원작 FUN_004044e6)
+            for (k, hit) in strike.targets.iter().enumerate() {
+                let hit_st = 20 + (k as u32) * 4;
+                let num_st = if k == 0 { 26 } else { hit_st + 3 };
+                let y = hit.target;
+                let is_crit = crit && k == 0;
+                if st == hit_st {
+                    let (vx, vy) = (self.units[y].x, self.units[y].y);
+                    let before = (
+                        self.units[y].hp,
+                        self.units[y].mp,
+                        self.units[y].off.exp as i32,
+                        self.units[y].off.gear_exp[1].min(100) as i32,
+                    );
+                    let mut hp_after_hit = self.units[y].hp;
+                    let mut bean_after = None;
+                    // 장비 경험치 (원작 FUN_00406163 → FUN_00405fcc / FUN_00405be9):
+                    // 공격자 무기는 타격 전체 중 최대치 1회만 정산하고, 맞은 쪽 방어구는 대상마다 즉시 정산
+                    let (lx, ly) = (self.units[x].level, self.units[y].level);
+                    if self.weapon_stat(x) == Some(0) {
+                        let wk = if hit.dmg.is_none() { 1 } else if ly < lx { 2 } else { 3 };
+                        match self.strike_wexp.iter_mut().find(|r| r.0 == x) {
+                            Some(r) => r.1 = r.1.max(wk),
+                            None => self.strike_wexp.push((x, wk)),
                         }
-                        format!("MP-{m}")
                     }
-                    Some(v) => {
-                        self.units[y].hp -= v;
-                        hp_after_hit = self.units[y].hp;
-                        self.units[y].pose = Some(if v > 0 { 9 } else { 2 });
-                        if v > 0 {
-                            if let Some(bean) = self.after_hit(x, y, true) {
-                                hp_after_hit = bean.1;
-                                bean_after = Some(bean);
+                    let alv0 = self.units[y].off.armor.map(|a| a.1);
+                    self.gear_exp(y, 1, if hit.dmg.is_none() { 1 } else if lx < ly { 3 } else { 4 });
+                    // 맞는 소리 (원작 FUN_004044e6: 실제 피해 없음 30, 맞음 35, 회심이면 +1)
+                    let dealt = hit.dmg.unwrap_or(0) > 0;
+                    self.sounds.push(format!("SE{:02}.WAV", if dealt { 35 } else { 30 } + is_crit as u32));
+                    let text = match hit.dmg {
+                        None => {
+                            self.units[y].pose = Some(2);
+                            "빗나감".to_string()
+                        }
+                        Some(v) if hit.mp_dmg => {
+                            // 용린갑옷: MP 로 받음
+                            let m = v.min(self.units[y].mp).max(0);
+                            self.units[y].mp -= m;
+                            hp_after_hit = self.units[y].hp;
+                            self.units[y].pose = Some(if m > 0 { 9 } else { 2 });
+                            if hit.set_status != 0 && self.units[y].hp > 0 {
+                                self.units[y].status |= hit.set_status;
                             }
+                            format!("MP-{m}")
                         }
-                        if hp_after_hit <= 0 {
-                            self.killed_by = Some(x);
+                        Some(v) => {
+                            self.units[y].hp -= v;
+                            hp_after_hit = self.units[y].hp;
+                            self.units[y].pose = Some(if v > 0 { 9 } else { 2 });
+                            if v > 0 && self.units[y].hp > 0 {
+                                if hit.set_status != 0 {
+                                    self.units[y].status |= hit.set_status;
+                                }
+                                if let Some(bean) = self.trigger_bean(y) {
+                                    hp_after_hit = bean.1;
+                                    bean_after = Some(bean);
+                                }
+                            }
+                            if hp_after_hit <= 0 {
+                                self.killed_by = Some(x);
+                            }
+                            if is_crit { format!("치명타 {v}") } else { format!("{v}") }
                         }
-                        if crit { format!("치명타 {v}") } else { format!("{v}") }
+                    };
+                    // 경험치 (원작 FUN_00403afb, 빗나가도): 쓰러뜨렸으면 큰 값 (승리 목표 장수면 2배), × 장비 기본치/10.
+                    // 공격자와 반격하는 쪽 모두 — 그 부대의 타격 중 가장 큰 값을 타격이 끝난 뒤 한 번에
+                    if self.units[x].side == Side::Player {
+                        let killed = hp_after_hit <= 0;
+                        let mut e = Self::exp_for(self.units[x].level, self.units[y].level, killed);
+                        if killed && self.win_target == Some(self.units[y].person) {
+                            e *= 2;
+                        }
+                        let e = self.units[x].off.gear_base(&self.items.clone()) * e / 10;
+                        match self.strike_exp.iter_mut().find(|r| r.0 == x) {
+                            Some(r) => r.1 = r.1.max(e),
+                            None => self.strike_exp.push((x, e)),
+                        }
                     }
-                };
-                // 경험치 (원작 FUN_00403afb, 빗나가도): 쓰러뜨렸으면 큰 값 (승리 목표 장수면 2배), × 장비 기본치/10.
-                // 공격자와 반격하는 쪽 모두 — 그 부대의 타격 중 가장 큰 값을 타격이 끝난 뒤 한 번에
-                if x != y && self.units[x].side == Side::Player {
-                    let killed = hp_after_hit <= 0;
-                    let mut e = Self::exp_for(self.units[x].level, self.units[y].level, killed);
-                    if killed && self.win_target == Some(self.units[y].person) {
-                        e *= 2;
-                    }
-                    let e = self.units[x].off.gear_base(&self.items.clone()) * e / 10;
-                    match self.strike_exp.iter_mut().find(|r| r.0 == x) {
-                        Some(r) => r.1 = r.1.max(e),
-                        None => self.strike_exp.push((x, e)),
+                    if hit.dmg.is_some() {
+                        let un = &self.units[y];
+                        let mut w = self.make_dmg_win(y, (before.0, hp_after_hit.max(0)), (before.1, un.mp), (before.2.min(100), un.off.exp.min(100) as i32));
+                        let aex_to = if un.off.armor.map(|a| a.1) > alv0 || un.off.gear_exp[1] == 0xFF { 100 } else { un.off.gear_exp[1].min(100) as i32 };
+                        w.aex = (before.3, aex_to);
+                        w.after_bean = bean_after;
+                        if multi {
+                            self.dmg_queue.push_back(w);
+                        } else {
+                            self.dmg_win = Some(w);
+                        }
+                    } else if !multi || k == 0 {
+                        self.popup = Some((vx * CELL + 8 - self.cam.0, vy * CELL - 8 - self.cam.1, text, 24));
                     }
                 }
-                // 맞은 부대 창 (값이 줄어드는 게이지 — 콩주머니 발동 전 실제 피해 직후 HP 를 먼저 표시)
-                if dmg.is_some() {
-                    let un = &self.units[y];
-                    let mut w = self.make_dmg_win(y, (before.0, hp_after_hit.max(0)), (before.1, un.mp), (before.2.min(100), un.off.exp.min(100) as i32));
-                    w.after_bean = bean_after;
-                    self.dmg_win = Some(w);
-                    let _ = text;
-                } else {
-                    self.popup = Some((vx * CELL + 8 - self.cam.0, vy * CELL - 8 - self.cam.1, text, 24));
+                if st == num_st {
+                    if let Some(v) = hit.dmg.filter(|&v| v > 0) {
+                        self.dmg_nums.push((y, v, hit.mp_dmg));
+                    }
                 }
             }
-            // 데미지 숫자 (원작 FUN_00404849 단위 17 → FUN_00451ad1): 맞은 부대 칸 위에, 타격이 끝날 때까지
-            if st == 26 {
-                if let Some(v) = dmg.filter(|&v| v > 0) {
-                    self.dmg_num = Some((y, v, false));
+            let end_swing = 38 + (strike.targets.len().saturating_sub(1) as u32) * 4;
+            if st == end_swing {
+                for hit in &strike.targets {
+                    if self.units[hit.target].hp > 0 {
+                        self.units[hit.target].pose = None;
+                    }
                 }
             }
-            // 원작 단위 25 (FUN_00404849 0x19): 맞는 쪽 자세 끝
-            if st == 38 && x != y && self.units[y].hp > 0 {
-                self.units[y].pose = None;
-            }
-            if st >= if self.dmg_win.is_some() { 60 } else { 41 } {
-                if let Some((u, d)) = self.def_dir.take() {
-                    self.units[u].dir = d;
-                    if self.units[u].pose == Some(2) {
-                        self.units[u].pose = None;
+            let finish_st = if !multi && self.dmg_win.is_some() { 60 } else { end_swing + 3 };
+            if st >= finish_st {
+                for (u_id, orig_dir) in self.def_dirs.drain(..) {
+                    self.units[u_id].dir = orig_dir;
+                    if self.units[u_id].pose == Some(2) {
+                        self.units[u_id].pose = None;
                     }
                 }
                 let bean_after = self.dmg_win.as_mut().and_then(|w| w.after_bean.take());
-                self.dmg_num = None;
+                self.dmg_nums.clear();
                 self.dmg_win = None;
                 self.units[x].pose = None;
-                self.units[y].pose = None;
+                for hit in &strike.targets {
+                    self.units[hit.target].pose = None;
+                }
                 self.strikes.pop_front();
                 self.strike_t = 0;
                 self.shout_checked = false;
-                if self.units[y].hp <= 0 {
-                    self.strikes.retain(|s| s.0 != y && s.1 != y);
-                }
+                self.strikes.retain_mut(|s| {
+                    if self.units[s.attacker].hp <= 0 {
+                        return false;
+                    }
+                    s.targets.retain(|h| self.units[h.target].hp > 0);
+                    !s.targets.is_empty()
+                });
                 if let Some(bean) = bean_after {
                     self.bean_queue.push_back(bean);
                 }
-                // 콩주머니가 발동했으면 피해 창 직후 먼저 콩 사용 연출·회복 창을 돌리고, 그 뒤에 경험치 창으로 (원작 FUN_00406851: FUN_00405be9 → FUN_00405fcc)
-                let need_flush = self.strikes.front().map(|s| s.0) != Some(x);
-                if !self.bean_queue.is_empty() {
+                // 피해 창 대기열·콩주머니를 먼저 돌린 뒤 공격자 경험치·무기 경험치 정산 (원작 FUN_00406851: FUN_00405be9 → FUN_00405fcc)
+                let need_flush = self.strikes.front().map(|s| s.attacker) != Some(x);
+                if !self.bean_queue.is_empty() || !self.dmg_queue.is_empty() {
                     if need_flush {
                         self.pending_flush = Some(x);
                     }
-                    let _ = self.step_bean_anim();
+                    if !self.bean_queue.is_empty() {
+                        let _ = self.step_bean_anim();
+                    } else if let Some(next_w) = self.dmg_queue.pop_front() {
+                        self.dmg_win = Some(next_w);
+                    }
                 } else if need_flush {
                     self.flush_exp(x);
+                    if let Some(next_w) = self.dmg_queue.pop_front() {
+                        self.dmg_win = Some(next_w);
+                    }
                 }
             }
             return false;
@@ -3659,28 +3850,35 @@ impl Battle {
         true
     }
 
-    /// 부대 x 의 쌓인 경험치를 주고 창을 띄움 (원작 FUN_00405fcc: FUN_00452964 → FUN_00408d42)
+    /// 부대 x 의 쌓인 경험치·무기 경험치를 한 번에 정산하고 창을 대기열에 넣음 (원작 FUN_00405fcc: FUN_00452964 → FUN_004086c6 / FUN_00408d42)
     fn flush_exp(&mut self, x: usize) {
-        let Some(i) = self.strike_exp.iter().position(|r| r.0 == x) else { return };
-        let (_, e) = self.strike_exp.remove(i);
-        if e == 0 || self.units[x].hp <= 0 {
+        let e = self.strike_exp.iter().position(|r| r.0 == x).map(|i| self.strike_exp.remove(i).1).unwrap_or(0);
+        let wk = self.strike_wexp.iter().position(|r| r.0 == x).map(|i| self.strike_wexp.remove(i).1).unwrap_or(0);
+        if (e == 0 && wk == 0) || self.units[x].hp <= 0 {
             return;
         }
         let (ex0, lv0) = (self.units[x].off.exp, self.units[x].off.level);
-        let m = format!("@경험치 {} +{e}", self.units[x].person);
-        self.cast_log.push(m);
-        let ups = self.units[x].off.gain_exp(&self.jobs.clone(), e);
-        if ups > 0 {
-            let lv = self.units[x].off.level as i32;
-            self.levelups.push_back((x, lv));
+        let (wex0, wlv0) = (self.units[x].off.gear_exp[0].min(100) as i32, self.units[x].off.weapon.map(|w| w.1));
+        if wk > 0 {
+            self.gear_exp(x, 0, wk);
+        }
+        if e > 0 {
+            let m = format!("@경험치 {} +{e}", self.units[x].person);
+            self.cast_log.push(m);
+            let ups = self.units[x].off.gain_exp(&self.jobs.clone(), e);
+            if ups > 0 {
+                let lv = self.units[x].off.level as i32;
+                self.levelups.push_back((x, lv));
+            }
         }
         let o = &self.units[x].off;
         let to = if o.level > lv0 { 100 } else { o.exp.min(100) as i32 };
-        if to != ex0.min(100) as i32 {
+        let wex_to = if o.weapon.map(|w| w.1) > wlv0 || o.gear_exp[0] == 0xFF { 100 } else { o.gear_exp[0].min(100) as i32 };
+        if to != ex0.min(100) as i32 || wex_to != wex0 {
             let un = &self.units[x];
-            self.dmg_win = Some(self.make_dmg_win(x, (un.hp, un.hp), (un.mp, un.mp), (ex0.min(100) as i32, to)));
-            self.strikes.push_front((x, x, Some(-1), false));
-            self.strike_t = 21;
+            let mut w = self.make_dmg_win(x, (un.hp, un.hp), (un.mp, un.mp), (ex0.min(100) as i32, to));
+            w.wex = (wex0, wex_to);
+            self.dmg_queue.push_back(w);
         }
     }
 
@@ -3793,6 +3991,7 @@ impl Battle {
         // 공격·책략·콩주머니 연출이 끝나고 사건 검사까지 지난 뒤에만
         !self.strikes.is_empty()
             || self.dmg_win.is_some()
+            || !self.dmg_queue.is_empty()
             || self.bean_anim.is_some()
             || !self.bean_queue.is_empty()
             || self.attack_target.is_some()
@@ -3941,9 +4140,13 @@ impl Battle {
         let pct = |b: &Self, o: usize, d: i32| d * 10 / b.units[o].max_hp.max(1);
         let mut sc = match sid {
             0..=8 | 0xA..=0xD | 0xF..=0x14 | 0x21..=0x24 => {
-                let pw = self.boost_power(u, sid, strategy::power(sid));
+                // 원작 FUN_00422aba: AI 는 자기 HP 가 가득 차 있으면 유혹(0x14)을 쓰지 않음
+                if sid == 0x14 && self.units[u].hp >= self.units[u].max_hp {
+                    return 0;
+                }
+                let pw = strategy::power(sid);
                 let ok = (self.rand(100) as u32) < self.strat_rate_for(u, t, sid);
-                let d = if ok { self.strat_damage_base(u, t, pw, st.cat) as i32 } else { 0 };
+                let d = if ok { self.strat_damage_base(u, t, sid, pw, st.cat) as i32 } else { 0 };
                 let mut sc = if d == 0 { 0 } else if d >= tu.hp { 76 } else if pct(self, t, d) >= 3 { 30 } else if pct(self, t, d) >= 1 { 10 } else { 1 };
                 if sc > 0 {
                     match sid {
@@ -3965,7 +4168,7 @@ impl Battle {
                             sc -= 4;
                         }
                         for &o in &others {
-                            let d = self.strat_damage_base(u, o, pw, st.cat) as i32;
+                            let d = self.strat_damage_base(u, o, sid, pw, st.cat) as i32;
                             sc += if d >= self.units[o].hp { 10 } else if pct(self, o, d) >= 1 { 4 } else { 0 };
                         }
                     }
@@ -4323,7 +4526,7 @@ impl Battle {
             for &sid in &strats {
                 let Some(st) = self.strat(sid).cloned() else { continue };
                 let mut offs = Self::range_offsets(st.range);
-                if st.target == 1 || st.range == 11 {
+                if (st.target == 1 && sid != 57) || st.range == 11 {
                     offs.push((0, 0));
                 }
                 for (dx, dy) in offs {
@@ -4657,26 +4860,32 @@ impl Battle {
             // 사망: 무릎 꿇은 그림 (원작 UNIT_MOV +0x5100)
             let frame = if matches!(u.leave, Some((2, _))) { 9 } else { frame };
             let (mut sx, mut sy) = (u.px as i32 - self.cam.0, u.py as i32 - self.cam.1);
-            // 맞는 순간 (원작 단위 13·14 = 20..22틱) 공격 반대쪽으로 밀림: 막기 8px, 맞음 4px (회심 8px), 맞으면 하얗게 (FUN_00432970 +12)
+            // 맞는 순간 (주 대상 20..23틱, 광역 주변 대상은 4틱 간격) 공격 반대쪽으로 밀림: 막기 8px, 맞음 4px (회심 8px), 맞으면 하얗게 (FUN_00432970 +12)
             let mut hit_white = false;
-            if let Some(&(ax, dy_u, dmg, crit)) = self.strikes.front() {
-                if dy_u == i && ax != i && (20..23).contains(&self.strike_t) && matches!(u.pose, Some(2) | Some(9)) {
-                    let hurt = u.pose == Some(9);
-                    let k = if hurt { if crit { 8 } else { 4 } } else { 8 };
-                    match u.dir {
-                        0 => sy -= k,
-                        1 => sy += k,
-                        2 => sx += k,
-                        _ => sx -= k,
+            if let Some(strike) = self.strikes.front() {
+                if strike.attacker != i && matches!(u.pose, Some(2) | Some(9)) {
+                    if let Some((k_idx, hit)) = strike.targets.iter().enumerate().find(|(_, h)| h.target == i) {
+                        let hit_st = 20 + (k_idx as u32) * 4;
+                        if (hit_st..hit_st + 3).contains(&self.strike_t) {
+                            let hurt = u.pose == Some(9);
+                            let is_crit = strike.crit && k_idx == 0;
+                            let k = if hurt { if is_crit { 8 } else { 4 } } else { 8 };
+                            match u.dir {
+                                0 => sy -= k,
+                                1 => sy += k,
+                                2 => sx += k,
+                                _ => sx -= k,
+                            }
+                            hit_white = hurt && hit.dmg.is_some_and(|v| v > 0);
+                        }
                     }
-                    hit_white = hurt && dmg.is_some_and(|v| v > 0);
                 }
             }
             // 행동 끝 = 어둡게 (진영·차례 상관없이, 그 진영 차례가 다시 올 때까지), 독 = 4틱 중 2틱 초록빛 (원작 FUN_00440c8f)
             let lut_dark = u.acted && u.hp > 0;
             let lut_poison = u.status & status::POISON != 0 && (tick / 4) % 4 > 1;
             // 공격 동작 (UNIT_ATK) · 맞음 (UNIT_SPC 3) — 콩주머니 사용 연출 중에는 정면 자세 유지
-            let striking = self.bean_anim.is_none() && self.strikes.front().is_some_and(|s| s.0 == i);
+            let striking = self.bean_anim.is_none() && self.strikes.front().is_some_and(|s| s.attacker == i && self.strike_t > 0);
             if let (Some(6), true, Some(atk)) = (u.pose, striking, &u.atk) {
                 let base = match u.dir {
                     0 => 0,
@@ -4880,7 +5089,7 @@ impl Battle {
         }
         let Some(f) = font else { return };
         // 데미지 숫자: 전각 숫자, 글자 0x12 테두리 0x18 (MP 는 0x45)
-        if let Some((u, v, mp)) = self.dmg_num {
+        for &(u, v, mp) in &self.dmg_nums {
             if let Some(un) = self.units.get(u) {
                 let s: String = v.to_string().chars().map(|c| char::from_u32(0xFF10 + c.to_digit(10).unwrap_or(0)).unwrap_or(c)).collect();
                 let (x, y) = (un.px as i32 - self.cam.0, un.py as i32 - self.cam.1);
@@ -5327,5 +5536,270 @@ fn leave_units(kind: u8) -> u32 {
         0 => 12,
         1 => 16,
         _ => 68,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_battle() -> Option<Battle> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/DATA.E5");
+        let raw = std::fs::read(path).ok()?;
+        let items = Rc::new(crate::ls12::get(&raw, 1)?);
+        let jobs = Rc::new(crate::ls12::get(&raw, 3)?);
+        let terrain_tab = Rc::new(crate::ls12::get(&raw, 4)?);
+        let strategies = Rc::new(strategy::parse(&crate::ls12::get(&raw, 5)?));
+        let mut b = Battle::new(0, jobs, terrain_tab);
+        b.items = items;
+        b.strategies = strategies;
+        b.cols = 12;
+        b.rows = 12;
+        b.terrain = vec![0; 144];
+        b.overlay = vec![0xFF; 144];
+        Some(b)
+    }
+
+    fn spawn(b: &mut Battle, person: usize, side: Side, job: u8, lv: u8, x: i32, y: i32) -> usize {
+        let mut off = Officer {
+            person,
+            job,
+            level: lv,
+            exp: 0,
+            stats: [80, 80, 80, 80, 80],
+            base: [80, 80, 80, 80, 80],
+            max_hp: 200,
+            max_mp: 100,
+            weapon: None,
+            armor: None,
+            acc: None,
+            gear_exp: [0; 2],
+        };
+        let hp = off.hp_max(&b.items) as i32;
+        let mp = off.mp_max(&b.items) as i32;
+        off.exp = 10;
+        let idx = b.units.len();
+        b.units.push(Unit {
+            person,
+            side,
+            x,
+            y,
+            px: (x * CELL) as f32,
+            py: (y * CELL) as f32,
+            path: VecDeque::new(),
+            dir: 0,
+            hp,
+            max_hp: hp,
+            level: lv as i32,
+            job,
+            off,
+            mp,
+            state: [3; 5],
+            mv_state: 3,
+            status: 0,
+            acted: false,
+            visible: true,
+            gone: false,
+            ai: if side == Side::Player { 7 } else { 1 },
+            ai_person: None,
+            ai_target: None,
+            sprite: None,
+            atk: None,
+            spc: None,
+            sprite_idx: 0,
+            pose: None,
+            fade: 0,
+            leave: None,
+            motion: None,
+            appear: None,
+            third: false,
+            end_dir: None,
+        });
+        idx
+    }
+
+    #[test]
+    fn meteor_mace_confuse_prevents_counterattack_and_zero_dmg_no_status() {
+        let Some(mut b) = test_battle() else { return };
+        // 초선(무희 job=36) + 유성추(item=30, 혼란 '#') vs 인접 보병(job=3)
+        let diaochan = spawn(&mut b, 18, Side::Player, 36, 20, 5, 5);
+        b.units[diaochan].off.weapon = Some((30, 3));
+        b.units[diaochan].off.stats[3] = 200; // 명중 보장
+        let foe = spawn(&mut b, 50, Side::Enemy, 3, 20, 5, 6);
+        b.units[foe].off.stats[3] = 50;
+
+        for seed in 1..30 {
+            b.rng = seed * 9973;
+            b.units[diaochan].hp = 200;
+            b.units[foe].hp = 200;
+            b.units[foe].status = 0;
+            b.resolve(diaochan, foe);
+            assert!(!b.strikes.is_empty());
+            assert_eq!(b.strikes[0].targets[0].set_status, status::CONFUSE);
+            // 유성추로 첫 타에 혼란이 걸렸으므로 적의 반격 타격이 절대 없어야 함
+            assert!(
+                b.strikes.iter().all(|s| s.attacker == diaochan),
+                "confused enemy must never counterattack (seed={seed}, strikes={:?})",
+                b.strikes
+            );
+        }
+
+        // 실제 attack_step + animate 끝까지 진행했을 때 혼란 상태 반영 및 반격 0회 확인
+        b.units[diaochan].hp = 200;
+        b.units[foe].hp = 200;
+        b.units[foe].status = 0;
+        b.cast_log.clear();
+        let mut ticks = 0;
+        while !b.attack_step(diaochan, foe, ticks) {
+            b.animate();
+            ticks += 1;
+            assert!(ticks < 300);
+        }
+        assert_ne!(b.units[foe].status & status::CONFUSE, 0);
+        assert_eq!(b.units[diaochan].hp, 200, "초선이 반격 피해를 입으면 안 됨");
+
+        // 황금갑옷(45) + 옥새(82, 100% 회심) 조합으로 피해가 0 으로 막혔을 때는 상태이상이 걸리지 않고 반격 가능해야 함 (FUN_00405be9)
+        b.units[diaochan].off.acc = Some(82);
+        b.units[foe].off.armor = Some((45, 3));
+        b.units[foe].hp = 200;
+        b.units[foe].status = 0;
+        b.units[diaochan].off.stats[3] = 60; // 연속공격 안 뜨게
+        b.units[foe].off.stats[3] = 60;
+        b.rng = 42;
+        b.resolve(diaochan, foe);
+        assert_eq!(b.strikes[0].targets[0].dmg, Some(0));
+        assert_eq!(b.strikes[0].targets[0].set_status, 0);
+        assert!(b.strikes.iter().any(|s| s.attacker == foe), "0-damage blocked hit should not confuse, so foe counters");
+    }
+
+    #[test]
+    fn snake_spear_and_catapult_swing_once_per_volley() {
+        let Some(mut b) = test_battle() else { return };
+        // 장비(기병 job=9) + 사모(item=26, '+' splash=4) → 주 대상(6,5) + 뒤 칸(7,5) 동시 타격
+        let zhang = spawn(&mut b, 4, Side::Player, 9, 20, 5, 5);
+        b.units[zhang].off.weapon = Some((26, 1));
+        b.units[zhang].off.stats = [120, 100, 60, 80, 80];
+        let e1 = spawn(&mut b, 51, Side::Enemy, 6, 20, 6, 5);
+        let e2 = spawn(&mut b, 52, Side::Enemy, 6, 20, 7, 5);
+
+        b.rng = 7;
+        b.cast_log.clear();
+        let mut ticks = 0;
+        while !b.attack_step(zhang, e1, ticks) {
+            b.animate();
+            ticks += 1;
+            assert!(ticks < 400);
+        }
+        let atk_logs: Vec<&String> = b.cast_log.iter().filter(|s| s.starts_with("@공격")).collect();
+        assert_eq!(atk_logs.len(), 1, "사모 1회 공격 시 공격 동작은 1번만 나와야 함: {atk_logs:?}");
+        assert_eq!(atk_logs[0], "@공격 4→51,52");
+        assert!(b.units[e1].hp < 200 && b.units[e2].hp < 200, "두 적 모두 피해를 입어야 함");
+        assert_eq!(b.units[zhang].off.gear_exp[0], 3, "무기 경험치는 대상 수만큼 중복 가산되지 않고 최대치 1회만 증가");
+
+        // 중포차(job=0x10, splash=1 십자 5칸): 1번 발사로 중심+상하좌우 5부대 타격 (과거 5번 휘두르던 문제 수정 확인)
+        let cat = spawn(&mut b, 10, Side::Player, 0x10, 20, 1, 9);
+        b.units[cat].off.weapon = Some((12, 1));
+        b.units[cat].off.acc = Some(71); // 가죽장갑으로 명중 100%, 순발력은 동등하게 두어 단타 검증
+        let c0 = spawn(&mut b, 60, Side::Enemy, 3, 20, 5, 9);
+        let c1 = spawn(&mut b, 61, Side::Enemy, 3, 20, 5, 8);
+        let c2 = spawn(&mut b, 62, Side::Enemy, 3, 20, 6, 9);
+        let c3 = spawn(&mut b, 63, Side::Enemy, 3, 20, 5, 10);
+        let c4 = spawn(&mut b, 64, Side::Enemy, 3, 20, 4, 9);
+        b.rng = 99;
+        b.cast_log.clear();
+        let mut ticks = 0;
+        while !b.attack_step(cat, c0, ticks) {
+            b.animate();
+            ticks += 1;
+            assert!(ticks < 600);
+        }
+        let atk_logs: Vec<&String> = b.cast_log.iter().filter(|s| s.starts_with("@공격")).collect();
+        assert_eq!(atk_logs.len(), 1, "중포차 1회 포격 시 공격 동작은 1번만 나와야 함: {atk_logs:?}");
+        for &u in &[c0, c1, c2, c3, c4] {
+            assert!(b.units[u].hp < 200, "십자 범위 적 {u} 피해 누락");
+        }
+        assert_eq!(b.units[cat].off.gear_exp[0], 3, "중포차 무기 경험치도 타격당 1회만 증가");
+    }
+
+    #[test]
+    fn temptation_absorbs_hp_and_dancer_doubles_damage_and_espionage_absorbs_mp() {
+        let Some(mut b) = test_battle() else { return };
+        let diaochan = spawn(&mut b, 18, Side::Player, 36, 20, 5, 5);
+        let mage = spawn(&mut b, 7, Side::Player, 24, 20, 4, 5);
+        let foe = spawn(&mut b, 70, Side::Enemy, 3, 20, 5, 6);
+        b.units[diaochan].off.stats[2] = 92;
+        b.units[mage].off.stats[2] = 92;
+        b.units[foe].off.stats[2] = 60;
+
+        let base_mage = b.strat_damage_base(mage, foe, 20, strategy::power(20), 7);
+        let base_dancer = b.strat_damage_base(diaochan, foe, 20, strategy::power(20), 7);
+        assert_eq!(base_dancer, base_mage * 2, "원작 FUN_0043e0ba: 무희계(병종 12)는 유혹 피해가 정확히 2배");
+        assert!(
+            b.strat_rate_for(diaochan, foe, 20) > b.strat_rate_for(mage, foe, 20),
+            "원작 FUN_0043d84f: 무희계는 유혹 명중률 1.5배"
+        );
+
+        b.units[diaochan].hp = 80;
+        b.units[diaochan].mp = 50;
+        b.units[foe].hp = 200;
+        b.dmg_queue.clear();
+        b.rng = 123;
+        b.cast_apply(diaochan, 20, (5, 6));
+        let dealt = 200 - b.units[foe].hp;
+        assert!(dealt > 50, "무희 유혹 피해량 확인: {dealt}");
+        assert_eq!(b.units[diaochan].hp, (80 + dealt).min(200), "유혹으로 깎은 만큼 내 HP가 차야 함");
+        assert_eq!(b.units[diaochan].mp, 42, "유혹 MP 8 소모");
+        assert_eq!(b.dmg_queue.len(), 2, "적 피해 창 뒤에 초선 회복+경험치 창 1개가 이어져야 함");
+        assert_eq!(b.dmg_queue[0].u, foe);
+        assert_eq!(b.dmg_queue[1].u, diaochan);
+        assert_eq!(b.dmg_queue[1].hp, (80, (80 + dealt).min(200)));
+
+        let ai_dancer = spawn(&mut b, 71, Side::Enemy, 36, 20, 8, 8);
+        let _p_target = spawn(&mut b, 0, Side::Player, 0, 20, 8, 9);
+        assert_eq!(b.ai_strat_score(ai_dancer, 20, (8, 8), (8, 9)), 0);
+        b.units[ai_dancer].hp = 100;
+        b.rng = 1;
+        assert!(b.ai_strat_score(ai_dancer, 20, (8, 8), (8, 9)) > 0);
+
+        // 첩보(sid=22, 0x16): 상대 MP 를 빼앗아 시전자 MP 에 보탬 (FUN_004255a5)
+        b.units[mage].mp = 20;
+        b.units[foe].mp = 60;
+        b.dmg_queue.clear();
+        b.rng = 5;
+        b.cast_apply(mage, 22, (5, 6));
+        let drained = 60 - b.units[foe].mp;
+        assert!(drained > 0);
+        assert_eq!(b.units[mage].mp, 16 + drained);
+        assert_eq!(b.dmg_queue.len(), 2);
+        assert_eq!(b.dmg_queue[1].u, mage);
+        assert_eq!(b.dmg_queue[1].mp, (16, 16 + drained));
+    }
+
+    #[test]
+    fn strategy_ranges_areas_and_primary_target_rules() {
+        let Some(mut b) = test_battle() else { return };
+        let r4 = Battle::range_offsets(4);
+        assert_eq!(r4.len(), 36);
+        for p in [(-4, 0), (4, 0), (0, -4), (0, 4)] {
+            assert!(r4.contains(&p), "kind=4 must contain {p:?}");
+        }
+        assert_eq!((b.strat(49).unwrap().range, b.strat(49).unwrap().area), (13, 1));
+        assert_eq!((b.strat(51).unwrap().range, b.strat(51).unwrap().area), (13, 1));
+        assert_eq!((b.strat(50).unwrap().range, b.strat(50).unwrap().area), (12, 2));
+        assert_eq!((b.strat(52).unwrap().range, b.strat(52).unwrap().area), (12, 2));
+        assert_eq!(Battle::area_cells(6, (5, 5), (0, 1)).len(), 25);
+
+        let caster = spawn(&mut b, 0, Side::Player, 0, 30, 5, 5);
+        let ally1 = spawn(&mut b, 1, Side::Player, 3, 20, 5, 7);
+        let ally2 = spawn(&mut b, 2, Side::Player, 3, 20, 5, 8);
+        assert!(!b.strat_can_aim(caster, 51, (5, 6)), "빈 칸에는 고양 시전 불가");
+        assert!(b.strat_can_aim(caster, 51, (5, 7)), "아군 부대 칸에는 고양 시전 가능");
+        assert_eq!(b.strat_victims(caster, 51, (5, 7)), vec![ally1, ally2]);
+
+        let adj_ally = spawn(&mut b, 3, Side::Player, 3, 20, 6, 5);
+        b.units[adj_ally].acted = true;
+        assert!(!b.strat_cells(caster, 57).contains(&(5, 5)));
+        assert!(!b.strat_can_aim(caster, 57, (5, 5)));
+        assert!(b.strat_can_aim(caster, 57, (6, 5)));
     }
 }
