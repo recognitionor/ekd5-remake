@@ -313,6 +313,19 @@
   canvas.addEventListener("pointerup", ptrUp);
   canvas.addEventListener("pointercancel", () => ptrUp());
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  // 마우스 휠·트랙패드 스크롤 → 위·아래 방향 입력 단계로 변환 (책략·도구·장수 목록 등 모든 스크롤 창 지원)
+  let wheelAcc = 0, wheelSteps = 0, wheelGap = false;
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    mouse = toGame(e);
+    const dy = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY;
+    wheelAcc += dy;
+    while (Math.abs(wheelAcc) >= 32) {
+      const s = wheelAcc > 0 ? 1 : -1;
+      wheelAcc -= s * 32;
+      wheelSteps = Math.max(-16, Math.min(16, wheelSteps + s));
+    }
+  }, { passive: false });
   function holdBtn(id, bit) {
     const b = document.getElementById(id);
     if (!b) return;
@@ -641,7 +654,15 @@
     let auto = 0;
     if (testAutoTitle || (testSkipIntro && w.waiting_text())) { if (++testPulse % 3 === 0) auto = KEY.DECIDE; }
     else if (speed >= 4 && w.waiting_text()) { if (++fastTick >= 8) { fastTick = 0; auto = KEY.DECIDE; } } else fastTick = 0;
-    w.tick(held | pulseBits | ptrDown | auto, m[0], m[1], mouse ? (hover ? 2 : 1) : 0, click | (alt ? 2 : 0));
+    let wheelBit = 0;
+    if (wheelSteps !== 0) {
+      if (!wheelGap) {
+        wheelBit = wheelSteps > 0 ? KEY.DOWN : KEY.UP;
+        wheelSteps += wheelSteps > 0 ? -1 : 1;
+        wheelGap = true;
+      } else wheelGap = false;
+    } else wheelGap = false;
+    w.tick(held | pulseBits | ptrDown | auto | wheelBit, m[0], m[1], mouse ? (hover ? 2 : 1) : 0, click | (alt ? 2 : 0));
     click = 0; alt = 0;
     updateFame(w.fame());
     const req = readOut(w.take_requests());

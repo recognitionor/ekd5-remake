@@ -49,6 +49,16 @@ pub const TOP_BAR: i32 = 24;
 pub const WEATHER_NAME: [&str; 5] = ["맑음", "흐림", "비", "호우", "눈"];
 /// 날씨 그림 자리 (위 띠 안, [메뉴] 왼쪽 — 216×50 을 80×18 로 줄임)
 pub const WEATHER_WIN: (i32, i32, i32, i32) = (480, 3, 80, 18);
+/// 책략·도구 목록 한 화면 최대 줄 수 및 줄 높이
+const LIST_VIS: usize = 12;
+const LIST_ROW_H: i32 = 24;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PopupPick {
+    None,
+    Row(usize),
+    Close,
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Unit {
@@ -441,6 +451,10 @@ pub struct Battle {
     pub tool_pic: Option<Rc<Pic>>,
     /// 책략 대상 고르기에서 효과 범위를 보여 줄 칸
     pub strat_aim: Option<(i32, i32)>,
+    /// 책략·도구 목록 스크롤 상태 (맨 윗줄, 선택 줄, 드래그 중: 시작 y·시작 top·이동 여부·누른 줄)
+    list_top: usize,
+    list_sel: usize,
+    list_drag: Option<(i32, usize, bool, usize)>,
     /// 장수 정보 창 열기 요청 (부대) — 길게 누르기·오른쪽 클릭 (원작 FUN_0047b36a)
     pub open_info: Option<usize>,
     /// 부대를 눌러 본 적이 있나 (처음 안내용)
@@ -541,20 +555,6 @@ pub fn sprite_index(person: usize, job: u8, side: Side) -> usize {
 }
 
 /// 48×48 칸들을 이어 붙인 맵 → 한 장
-/// 세로로 쌓인 그림의 k 번째 장 (size×size), 0 = 투명
-fn draw_frame(scr: &mut Screen, p: &Pic, size: usize, k: usize, dx: i32, dy: i32, flip: bool) {
-    let base = k * size * size;
-    for y in 0..size {
-        for x in 0..size {
-            let sx = if flip { size - 1 - x } else { x };
-            let Some(&c) = p.px.get(base + y * size + sx) else { return };
-            if c != 0 {
-                scr.fill(dx + x as i32, dy + y as i32, 1, 1, c);
-            }
-        }
-    }
-}
-
 pub fn untile_map(d: &[u8], cols: usize, rows: usize) -> Pic {
     let w = cols * 48;
     let mut px = vec![0u8; w * rows * 48];
@@ -683,6 +683,9 @@ impl Battle {
             tool_pic: None,
             open_info: None,
             strat_aim: None,
+            list_top: 0,
+            list_sel: 0,
+            list_drag: None,
             unit_tapped: false,
             suppress_tap: false,
             item_rise: None,
@@ -2947,15 +2950,23 @@ impl Battle {
 
     /// 끌어서 화면 옮기기 (어느 단계에서나). 반환: 끌지 않고 뗀 칸 (탭)
     pub fn drag_input(&mut self, inp: &Input) -> Option<(i32, i32)> {
+        // 책략·도구 목록이 열려 있을 때는 목록 자체 드래그 스크롤과 부딪히지 않게 전장 카메라 이동을 멈춤
+        if matches!(self.phase, Phase::StratList { .. } | Phase::ToolList { .. }) {
+            self.drag = None;
+            return None;
+        }
+        let modal_sys = matches!(self.phase, Phase::Sys { .. });
         // 전체 지도를 누르면 그곳으로
-        if let (Some((mx, my)), Some((x, y, w, h))) = (inp.mouse, self.minimap_rect()) {
-            if mx >= x && my >= y && mx < x + w && my < y + h {
-                if inp.held & key::DECIDE != 0 {
-                    let (cx, cy) = ((mx - x) / 6, (my - y) / 6);
-                    self.focus(cx, cy);
+        if !modal_sys {
+            if let (Some((mx, my)), Some((x, y, w, h))) = (inp.mouse, self.minimap_rect()) {
+                if mx >= x && my >= y && mx < x + w && my < y + h {
+                    if inp.held & key::DECIDE != 0 {
+                        let (cx, cy) = ((mx - x) / 6, (my - y) / 6);
+                        self.focus(cx, cy);
+                    }
+                    self.drag = None;
+                    return None;
                 }
-                self.drag = None;
-                return None;
             }
         }
         let mut tapped = None;
@@ -2967,7 +2978,7 @@ impl Battle {
                         if (mx - *sx).abs() + (my - *sy).abs() > 12 {
                             *moved = true;
                         }
-                        if *moved {
+                        if *moved && !modal_sys {
                             let (mw, mh) = (self.cols * CELL, self.rows * CELL);
                             self.cam.0 = (*cx - (mx - *sx)).clamp(0, (mw - 640).max(0));
                             self.cam.1 = (*cy - (my - *sy)).clamp(-TOP_BAR, (mh - 480).max(-TOP_BAR));
@@ -3004,12 +3015,15 @@ impl Battle {
             self.suppress_tap = false;
         }
         let mut tapped = self.drag_input(inp);
-        // 키보드
+        let modal_list = matches!(self.phase, Phase::StratList { .. } | Phase::ToolList { .. } | Phase::Sys { .. });
+        // 키보드 (목록 창이 열려 있을 때는 방향키·휠이 전장 커서를 움직이지 않게 함)
         let mut dc = (0, 0);
-        if inp.pressed & key::UP != 0 { dc.1 -= 1; }
-        if inp.pressed & key::DOWN != 0 { dc.1 += 1; }
-        if inp.pressed & key::LEFT != 0 { dc.0 -= 1; }
-        if inp.pressed & key::RIGHT != 0 { dc.0 += 1; }
+        if !modal_list {
+            if inp.pressed & key::UP != 0 { dc.1 -= 1; }
+            if inp.pressed & key::DOWN != 0 { dc.1 += 1; }
+            if inp.pressed & key::LEFT != 0 { dc.0 -= 1; }
+            if inp.pressed & key::RIGHT != 0 { dc.0 += 1; }
+        }
         if dc != (0, 0) {
             self.cursor = ((self.cursor.0 + dc.0).clamp(0, self.cols - 1), (self.cursor.1 + dc.1).clamp(0, self.rows - 1));
             let c = self.cursor;
@@ -3017,7 +3031,7 @@ impl Battle {
                 self.focus(c.0, c.1);
             }
         }
-        if inp.mouse.is_none() && inp.pressed & key::DECIDE != 0 {
+        if !modal_list && inp.mouse.is_none() && inp.pressed & key::DECIDE != 0 {
             tapped = Some(self.cursor);
         }
         let cancel = inp.pressed & key::CANCEL != 0;
@@ -3161,8 +3175,8 @@ impl Battle {
                     let pick = match inp.mouse {
                         Some((mx, my)) => {
                             let (bx, by) = self.menu_pos(u);
-                            if mx >= bx && mx < bx + 120 && my >= by && my < by + items.len() as i32 * 30 {
-                                Some(((my - by) / 30) as usize)
+                            if mx >= bx && mx < bx + 120 && my >= by && my < by + items.len() as i32 * 30 + 4 {
+                                Some(((my - by - 2).max(0) / 30) as usize)
                             } else {
                                 None
                             }
@@ -3185,10 +3199,16 @@ impl Battle {
                             }
                             Some("책략") => {
                                 let list = self.known_strategies(u);
+                                self.list_top = 0;
+                                self.list_sel = 0;
+                                self.list_drag = None;
                                 self.phase = Phase::StratList { unit: u, from, list };
                             }
                             Some("도구") => {
                                 let list = self.tool_list();
+                                self.list_top = 0;
+                                self.list_sel = 0;
+                                self.list_drag = None;
                                 self.phase = Phase::ToolList { unit: u, from, list };
                             }
                             Some("대기") => {
@@ -3203,12 +3223,10 @@ impl Battle {
                 }
             }
             Phase::StratList { unit, from, list } => {
-                if cancel {
-                    self.phase = Phase::Menu { unit, from };
-                } else if let (Some(_), Some((mx, my))) = (tapped, inp.mouse) {
-                    let (bx, by, w, _) = self.strat_box(list.len());
-                    if mx >= bx && mx < bx + w && my >= by + 8 {
-                        let k = ((my - by - 8) / 22) as usize;
+                let tap_any = tapped.is_some() || inp.pressed & key::DECIDE != 0;
+                match self.step_popup_list(list.len(), inp, tap_any, cancel) {
+                    PopupPick::Close => self.phase = Phase::Menu { unit, from },
+                    PopupPick::Row(k) => {
                         if let Some(&sid) = list.get(k) {
                             let need = self.strat_mp(unit, sid);
                             if let Some(why) = self.strat_block(unit, sid) {
@@ -3222,31 +3240,28 @@ impl Battle {
                                 self.message = Some(("MP가 모자랍니다".into(), 40));
                             }
                         }
-                    } else {
-                        self.phase = Phase::Menu { unit, from };
                     }
+                    PopupPick::None => {}
                 }
             }
             Phase::ToolList { unit, from, list } => {
-                if cancel {
-                    self.phase = Phase::Menu { unit, from };
-                } else if let (Some(_), Some((mx, my))) = (tapped, inp.mouse) {
-                    let (bx, by, w, _) = self.strat_box(list.len());
-                    if mx >= bx && mx < bx + w && my >= by + 8 {
-                        let k = ((my - by - 8) / 22) as usize;
+                let tap_any = tapped.is_some() || inp.pressed & key::DECIDE != 0;
+                match self.step_popup_list(list.len(), inp, tap_any, cancel) {
+                    PopupPick::Close => self.phase = Phase::Menu { unit, from },
+                    PopupPick::Row(k) => {
                         if let Some(&inv) = list.get(k) {
                             let (x, y) = (self.units[unit].x, self.units[unit].y);
                             let cells: Vec<(i32, i32)> = [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)].iter().map(|(dx, dy)| (x + dx, y + dy)).collect();
                             self.phase = Phase::ToolTarget { unit, from, inv, cells };
                         }
-                    } else {
-                        self.phase = Phase::Menu { unit, from };
                     }
+                    PopupPick::None => {}
                 }
             }
             Phase::ToolTarget { unit, from, inv, cells } => {
                 if cancel {
                     let list = self.tool_list();
+                    self.clamp_popup_list(list.len());
                     self.phase = Phase::ToolList { unit, from, list };
                 } else if let Some(c) = tapped {
                     match self.at(c.0, c.1).filter(|&t| cells.contains(&c) && !self.units[t].side.hostile(Side::Player) && self.tool_ok(inv, t)) {
@@ -3266,6 +3281,7 @@ impl Battle {
             Phase::StratTarget { unit, from, sid, cells } => {
                 if cancel {
                     let list = self.known_strategies(unit);
+                    self.clamp_popup_list(list.len());
                     self.phase = Phase::StratList { unit, from, list };
                 } else if let Some(c) = tapped {
                     // 범위 책략은 먼저 누른 칸에 효과 범위를 보여 주고, 같은 칸을 다시 누르면 시전 (마우스는 올려 두면 보임)
@@ -3584,15 +3600,149 @@ impl Battle {
         ]
     }
 
-    /// 책략 목록 창 (x, y, 폭, 높이)
+    /// 책략·도구 목록 창 (x, y, 폭, 높이) — 최대 12줄까지만 한 화면에 표시하고 초과분은 스크롤
     fn strat_box(&self, n: usize) -> (i32, i32, i32, i32) {
-        let h = n as i32 * 22 + 16;
-        (180, (240 - h / 2).max(30), 280, h)
+        let vis = n.clamp(1, LIST_VIS) as i32;
+        let h = 32 + vis * LIST_ROW_H + 10;
+        (170, (240 - h / 2).max(TOP_BAR + 6), 300, h)
     }
 
+    fn clamp_popup_list(&mut self, n: usize) {
+        self.list_drag = None;
+        if n == 0 {
+            self.list_top = 0;
+            self.list_sel = 0;
+            return;
+        }
+        self.list_sel = self.list_sel.min(n - 1);
+        let max_top = n.saturating_sub(LIST_VIS);
+        self.list_top = self.list_top.min(max_top);
+        if self.list_sel < self.list_top {
+            self.list_top = self.list_sel;
+        } else if self.list_sel >= self.list_top + LIST_VIS {
+            self.list_top = self.list_sel + 1 - LIST_VIS;
+        }
+    }
+
+    /// 책략·도구 목록 입력 처리 (드래그 스크롤·▲/▼ 버튼·스크롤바 트랙·마우스 휠·방향키 모두 지원)
+    fn step_popup_list(&mut self, n: usize, inp: &Input, tap_any: bool, cancel: bool) -> PopupPick {
+        if cancel {
+            self.list_drag = None;
+            return PopupPick::Close;
+        }
+        if n == 0 {
+            return if tap_any { PopupPick::Close } else { PopupPick::None };
+        }
+        let max_top = n.saturating_sub(LIST_VIS);
+        self.list_sel = self.list_sel.min(n - 1);
+        self.list_top = self.list_top.min(max_top);
+        let (bx, by, w, h) = self.strat_box(n);
+        let row_y0 = by + 30;
+        let row_y1 = row_y0 + n.min(LIST_VIS) as i32 * LIST_ROW_H;
+        let keys = inp.pressed & (key::DOWN | key::UP) != 0;
+        if inp.pressed & key::DOWN != 0 {
+            self.list_sel = (self.list_sel + 1) % n;
+        }
+        if inp.pressed & key::UP != 0 {
+            self.list_sel = (self.list_sel + n - 1) % n;
+        }
+        if keys {
+            if self.list_sel < self.list_top {
+                self.list_top = self.list_sel;
+            }
+            if self.list_sel >= self.list_top + LIST_VIS {
+                self.list_top = self.list_sel + 1 - LIST_VIS;
+            }
+        }
+        if let Some((sy, stop, moved, k)) = self.list_drag {
+            match inp.mouse {
+                Some((_, my)) if inp.held & key::DECIDE != 0 => {
+                    if k == usize::MAX && n > LIST_VIS {
+                        // 스크롤바 막대 직접 끌기
+                        let th = (row_y1 - row_y0 - 40).max(1);
+                        let pos = (my - (row_y0 + 20)).clamp(0, th);
+                        self.list_top = ((pos as usize * max_top) / th as usize).min(max_top);
+                        self.list_sel = self.list_sel.clamp(self.list_top, (self.list_top + LIST_VIS - 1).min(n - 1));
+                        self.list_drag = Some((sy, stop, true, usize::MAX));
+                        return PopupPick::None;
+                    }
+                    let moved = moved || (my - sy).abs() > 8;
+                    if moved && n > LIST_VIS {
+                        let t = stop as i32 - (my - sy) / LIST_ROW_H;
+                        self.list_top = t.clamp(0, max_top as i32) as usize;
+                        self.list_sel = self.list_sel.clamp(self.list_top, (self.list_top + LIST_VIS - 1).min(n - 1));
+                    }
+                    self.list_drag = Some((sy, stop, moved, k));
+                    return PopupPick::None;
+                }
+                _ => {
+                    self.list_drag = None;
+                    if !moved && k < n {
+                        self.list_sel = k;
+                        return PopupPick::Row(k);
+                    }
+                    return PopupPick::None;
+                }
+            }
+        }
+        if inp.hover && inp.held & key::DECIDE == 0 {
+            if let Some((mx, my)) = inp.mouse {
+                let right_limit = if n > LIST_VIS { bx + w - 28 } else { bx + w };
+                if mx >= bx && mx < right_limit && my >= row_y0 && my < row_y1 {
+                    let k = self.list_top + ((my - row_y0) / LIST_ROW_H) as usize;
+                    if k < n {
+                        self.list_sel = k;
+                    }
+                }
+            }
+        }
+        if tap_any {
+            if let Some((mx, my)) = inp.mouse {
+                if inp.click {
+                    if mx < bx || mx >= bx + w || my < by || my >= by + h {
+                        return PopupPick::Close;
+                    }
+                    if n > LIST_VIS && mx >= bx + w - 28 {
+                        if my < row_y0 + 20 {
+                            self.list_top = self.list_top.saturating_sub(LIST_VIS / 2);
+                            self.list_sel = self.list_top;
+                        } else if my >= row_y1 - 20 {
+                            self.list_top = (self.list_top + LIST_VIS / 2).min(max_top);
+                            self.list_sel = (self.list_top + LIST_VIS - 1).min(n - 1);
+                        } else {
+                            let th = (row_y1 - row_y0 - 40).max(1);
+                            let pos = (my - (row_y0 + 20)).clamp(0, th);
+                            self.list_top = ((pos as usize * max_top) / th as usize).min(max_top);
+                            self.list_sel = self.list_sel.clamp(self.list_top, (self.list_top + LIST_VIS - 1).min(n - 1));
+                            self.list_drag = Some((my, self.list_top, true, usize::MAX));
+                        }
+                        return PopupPick::None;
+                    }
+                    if my >= row_y0 && my < row_y1 {
+                        let k = self.list_top + ((my - row_y0) / LIST_ROW_H) as usize;
+                        if k < n {
+                            self.list_sel = k;
+                            // 손을 뗄 때 확정 (그사이 위아래로 끌면 스크롤, 대상 선택 창으로의 오작동 클릭 방지)
+                            self.list_drag = Some((my, self.list_top, false, k));
+                        }
+                    }
+                    return PopupPick::None;
+                }
+                // 마우스 커서가 있는 상태에서 키보드 Enter·Space 를 누른 경우 현재 강조 줄 확정
+                return PopupPick::Row(self.list_sel);
+            }
+            return PopupPick::Row(self.list_sel);
+        }
+        PopupPick::None
+    }
+
+    /// 행동 명령창 좌표: 화면 최하단·최우측 부대에서도 창 전체(5줄=154px)가 잘리지 않고 부대를 가리지 않게 배치
     fn menu_pos(&self, u: usize) -> (i32, i32) {
         let (sx, sy) = (self.units[u].x * CELL - self.cam.0, self.units[u].y * CELL - self.cam.1);
-        ((sx + 56).min(640 - 128), (sy - 8).clamp(8, 480 - 72))
+        let h = self.menu_items(u).len() as i32 * 30 + 4;
+        let bx = if sx + 56 + 120 <= 636 { sx + 56 } else { (sx - 128).max(4) };
+        let by = (sy - 8).clamp(TOP_BAR + 4, 480 - h - 6);
+        (bx, by)
     }
 
 
@@ -4928,6 +5078,86 @@ impl Battle {
             // 행동 끝 = 어둡게 (진영·차례 상관없이, 그 진영 차례가 다시 올 때까지), 독 = 4틱 중 2틱 초록빛 (원작 FUN_00440c8f)
             let lut_dark = u.acted && u.hp > 0;
             let lut_poison = u.status & status::POISON != 0 && (tick / 4) % 4 > 1;
+            let reveal = u.appear.map_or(48, |t| (((t * 2 / 3) + 1) * 4).min(48) as i32);
+            // 수전 선박·지형 가림 (원작 FUN_0045335c): 부대 중심 칸이 대하(13)면 선체 마스크로 하반신을 가리고 그 위에 4방향 선박(MARK.E5)을 겹쳐 그림
+            let tx = (u.px as i32 + 24).div_euclid(CELL);
+            let ty = (u.py as i32 + 24).div_euclid(CELL);
+            let terr_here = self.terr(tx, ty);
+            let wave = ((tick / 16) & 1) as usize;
+            let eff_dir = match (u.motion, u.pose, u.leave) {
+                (Some((12, mst)), None, None | Some((0, _))) => [0u8, 2, 1, 3, 0][((self.anim_tick.wrapping_sub(mst) / 3) as usize).min(4)],
+                (Some((11, mst)), None, None | Some((0, _))) => {
+                    let e = self.anim_tick.wrapping_sub(mst);
+                    if e < 27 { [0u8, 2, 1, 3][((e / 3) % 4) as usize] } else { u.dir }
+                }
+                _ => u.dir,
+            };
+            let blit_unit = |scr: &mut Screen, sp_px: &[u8], sz: i32, fr: usize, dx: i32, dy: i32, fl: bool, ov_lut: Option<&[u8]>| {
+                let (mo, mflip) = if sz == 64 {
+                    match terr_here {
+                        13 => match eff_dir {
+                            0 => (Some(0x12DC0 + wave * 0x1000), false),
+                            1 => (Some(0x14DC0 + wave * 0x1000), false),
+                            2 => (Some(0x16DC0 + wave * 0x1000), false),
+                            _ => (Some(0x16DC0 + wave * 0x1000), true),
+                        },
+                        9 | 10 => (Some(0x4BC0), false),
+                        2 => (Some(0x5BC0), false),
+                        1 => (Some(0x6BC0), false),
+                        7 => (Some(0x7BC0), false),
+                        _ => (None, false),
+                    }
+                } else {
+                    match terr_here {
+                        13 => match eff_dir {
+                            0 => (Some(0xF7C0 + wave * 0x900), false),
+                            1 => (Some(0x109C0 + wave * 0x900), false),
+                            2 => (Some(0x11BC0 + wave * 0x900), false),
+                            _ => (Some(0x11BC0 + wave * 0x900), true),
+                        },
+                        9 | 10 => (Some(0x27C0), false),
+                        2 => (Some(0x30C0), false),
+                        1 => (Some(0x39C0), false),
+                        7 => (Some(0x42C0), false),
+                        _ => (None, false),
+                    }
+                };
+                let mlen = (sz * sz) as usize;
+                let mask = mo.and_then(|o| self.mark.get(o..o + mlen));
+                let pad = (sz - 48) / 2;
+                for yy in 0..sz {
+                    let y48 = yy - pad;
+                    if (sink > 0 && y48 >= 48 - sink) || (u.appear.is_some() && y48 >= reveal) {
+                        continue;
+                    }
+                    for xx in 0..sz {
+                        let mx = if mflip { sz - 1 - xx } else { xx };
+                        if mask.is_some_and(|m| m[(yy * sz + mx) as usize] != 0) {
+                            continue;
+                        }
+                        if dissolve > 0 && ((xx * 7 + yy * 13) % 16) < dissolve {
+                            continue;
+                        }
+                        let sxp = if fl { sz - 1 - xx } else { xx };
+                        let c = sp_px.get(((fr as i32 * sz + yy) * sz + sxp) as usize).copied().unwrap_or(0);
+                        if c != 0 {
+                            let c = if let Some(ov) = ov_lut {
+                                ov[c as usize]
+                            } else if !white_lut.is_empty() {
+                                white_lut[c as usize]
+                            } else if lut_dark {
+                                dark_lut[c as usize]
+                            } else if lut_poison {
+                                poison_lut[c as usize]
+                            } else {
+                                c
+                            };
+                            scr.fill(dx + xx, dy + yy, 1, 1, c);
+                        }
+                    }
+                }
+            };
+            let mut flash_lut: Option<Vec<u8>> = None;
             // 공격 동작 (UNIT_ATK) · 맞음 (UNIT_SPC 3) — 콩주머니 사용 연출 중에는 정면 자세 유지
             let striking = self.bean_anim.is_none() && self.strikes.front().is_some_and(|s| s.attacker == i && self.strike_t > 0);
             if let (Some(6), true, Some(atk)) = (u.pose, striking, &u.atk) {
@@ -4950,33 +5180,18 @@ impl Battle {
                     // 기 모으기: 4비트 채널 + (단위/2 + 1) 로 밝게 (FUN_00432970)
                     let lv = ((c * 2 / 3) / 2 + 1).min(3) as u8;
                     let lut: Vec<u8> = (0..256usize).map(|q| { let p = scr.pal[q]; let f = |v: u8| ((v / 16 + lv).min(15)) * 17; if q == 0 { 0 } else { crate::palette::nearest(&scr.pal, [f(p[0]), f(p[1]), f(p[2])]) } }).collect();
-                    let flip = u.dir == 3;
-                    for yy in 0..64usize {
-                        for xx in 0..64usize {
-                            let sxp = if flip { 63 - xx } else { xx };
-                            let c = atk.px.get(k * 4096 + yy * 64 + sxp).copied().unwrap_or(0);
-                            if c != 0 {
-                                scr.fill(sx - 8 + xx as i32, sy - 8 + yy as i32, 1, 1, lut[c as usize]);
-                            }
-                        }
-                    }
+                    blit_unit(scr, &atk.px, 64, k, sx - 8, sy - 8, u.dir == 3, Some(&lut));
+                    flash_lut = Some(lut);
                 } else {
-                    draw_frame(scr, atk, 64, k, sx - 8, sy - 8, u.dir == 3);
+                    blit_unit(scr, &atk.px, 64, k, sx - 8, sy - 8, u.dir == 3, None);
                 }
             } else if let (Some(9), Some(spc), true) = (u.pose, &u.spc, hit_white) {
                 // 맞는 순간 하얗게
                 let lut: Vec<u8> = (0..256usize).map(|c| { let q = scr.pal[c]; let f = |v: u8| ((v / 16 + 12).min(15)) * 17; if c == 0 { 0 } else { crate::palette::nearest(&scr.pal, [f(q[0]), f(q[1]), f(q[2])]) } }).collect();
-                for yy in 0..48 {
-                    for xx in 0..48 {
-                        let sxp = if u.dir == 3 { 47 - xx } else { xx };
-                        let c = spc.px[((3 * 48 + yy) as usize) * 48 + sxp as usize];
-                        if c != 0 {
-                            scr.fill(sx + xx, sy + yy, 1, 1, lut[c as usize]);
-                        }
-                    }
-                }
+                blit_unit(scr, &spc.px, 48, 3, sx, sy, u.dir == 3, Some(&lut));
+                flash_lut = Some(lut);
             } else if let (Some(9), Some(spc)) = (u.pose, &u.spc) {
-                draw_frame(scr, spc, 48, 3, sx, sy, u.dir == 3);
+                blit_unit(scr, &spc.px, 48, 3, sx, sy, u.dir == 3, None);
             } else if let (Some(2), Some(spc)) = (u.pose, &u.spc) {
                 // 막기 (UNIT_SPC 0 아래 · 1 위 · 2 옆)
                 let k = match u.dir {
@@ -4984,11 +5199,10 @@ impl Battle {
                     1 => 1,
                     _ => 2,
                 };
-                draw_frame(scr, spc, 48, k, sx, sy, u.dir == 3);
+                blit_unit(scr, &spc.px, 48, k, sx, sy, u.dir == 3, None);
             } else if let (Some((m, _)), None, None | Some((0, _))) = (u.motion, u.pose, u.leave) {
                 // 스크립트 동작 (원작 FUN_0045976f): 1 승리 SPC4, 2 방어 SPC0-2, 3·10 맞음 SPC3, 4 무릎 MOV9,
                 // 5 공격 준비 ATK 첫 장, 6·7 공격 ATK, 8 옆걸음 MOV4-5, 9 지침 MOV9-10, 11 옆 서기 MOV8
-                let side = u.dir >= 2;
                 let flip = u.dir == 3;
                 let dir_k = match u.dir {
                     0 => 0,
@@ -5003,14 +5217,14 @@ impl Battle {
                                 2 => dir_k,
                                 _ => 3,
                             };
-                            draw_frame(scr, spc, 48, k, sx, sy, flip && (m != 1));
+                            blit_unit(scr, &spc.px, 48, k, sx, sy, flip && (m != 1), None);
                         }
                     }
                     5 | 6 | 7 => {
                         if let Some(atk) = &u.atk {
                             let base = dir_k * 4;
                             let k = if m == 5 { base } else { base + ((tick / 4) % 4) as usize };
-                            draw_frame(scr, atk, 64, k, sx - 8, sy - 8, flip);
+                            blit_unit(scr, &atk.px, 64, k, sx - 8, sy - 8, flip, None);
                         }
                     }
                     _ => {
@@ -5018,15 +5232,15 @@ impl Battle {
                             // 짧게 돌기 (원작 FUN_0045976f 12): 아래 6 · 옆 8 · 위 7 · 옆 8 뒤집기 · 아래 6 을 2단위씩
                             let e = self.anim_tick.wrapping_sub(u.motion.map_or(0, |m| m.1));
                             let (k, fl) = [(6, false), (8, false), (7, false), (8, true), (6, false)][((e / 3) as usize).min(4)];
-                            draw_frame(scr, sp, 48, k, sx, sy, fl);
+                            blit_unit(scr, &sp.px, 48, k, sx, sy, fl, None);
                         } else if m == 11 {
                             // 레벨업 돌기 (원작 FUN_0045976f 11): 아래 6 · 옆 8 · 위 7 · 옆 8 뒤집기 를 2틱씩 9번, 그다음 승리 자세 SPC4
                             let e = self.anim_tick.wrapping_sub(u.motion.map_or(0, |m| m.1));
                             if e < 27 {
                                 let (k, fl) = [(6, false), (8, false), (7, false), (8, true)][((e / 3) % 4) as usize];
-                                draw_frame(scr, sp, 48, k, sx, sy, fl);
+                                blit_unit(scr, &sp.px, 48, k, sx, sy, fl, None);
                             } else if let Some(spc) = &u.spc {
-                                draw_frame(scr, spc, 48, 4, sx, sy, false);
+                                blit_unit(scr, &spc.px, 48, 4, sx, sy, false, None);
                             }
                         } else {
                             let k = match m {
@@ -5035,39 +5249,44 @@ impl Battle {
                                 9 => 9 + ((tick / 8) % 2) as usize,
                                 _ => 8,
                             };
-                            draw_frame(scr, sp, 48, k, sx, sy, m == 8 && (flip || !side && false));
+                            blit_unit(scr, &sp.px, 48, k, sx, sy, m == 8 && flip, None);
                         }
                     }
                 }
             } else {
-                // 지형 가림 (원작 FUN_0045335c: 지형 9·10 물, 2 수풀, 1 풀, 7 눈 — 마스크가 있는 곳은 부대를 안 그림)
-                let mo = match self.terr(u.x, u.y) {
-                    9 | 10 => Some(0x27C0),
-                    2 => Some(0x30C0),
-                    1 => Some(0x39C0),
-                    7 => Some(0x42C0),
-                    _ => None,
+                blit_unit(scr, &sp.px, 48, frame as usize, sx, sy, flip, None);
+            }
+            // 대하(13) 위에서는 부대 위에 48×48 목선(MARK.E5 0xC1C0·0xD3C0·0xE5C0, 물결 2프레임)을 덧그림 (원작 FUN_0045335c)
+            if terr_here == 13 {
+                let (bo, bflip) = match eff_dir {
+                    0 => (0xC1C0 + wave * 0x900, false),
+                    1 => (0xD3C0 + wave * 0x900, false),
+                    2 => (0xE5C0 + wave * 0x900, false),
+                    _ => (0xE5C0 + wave * 0x900, true),
                 };
-                let mask = mo.and_then(|o| self.mark.get(o..o + 2304));
-                // 솟아오르며 나타나기: 위에서부터 단위마다 4줄씩
-                let reveal = u.appear.map_or(48, |t| (((t * 2 / 3) + 1) * 4).min(48) as i32);
-                for yy in 0..48 {
-                    if yy >= 48 - sink || yy >= reveal {
-                        continue;
-                    }
-                    for xx in 0..48 {
-                        if mask.is_some_and(|m| m[(yy * 48 + xx) as usize] != 0) {
+                if let Some(boat) = self.mark.get(bo..bo + 2304) {
+                    for yy in 0..48i32 {
+                        if (sink > 0 && yy >= 48 - sink) || (u.appear.is_some() && yy >= reveal) {
                             continue;
                         }
-                        // 흩어짐: 점점 많은 점을 빼기
-                        if dissolve > 0 && ((xx * 7 + yy * 13) % 16) < dissolve {
-                            continue;
-                        }
-                        let sxp = if flip { 47 - xx } else { xx };
-                        let c = sp.px[((frame * 48 + yy) as usize) * 48 + sxp as usize];
-                        if c != 0 {
-                            let c = if !white_lut.is_empty() { white_lut[c as usize] } else if lut_dark { dark_lut[c as usize] } else if lut_poison { poison_lut[c as usize] } else { c };
-                            scr.fill(sx + xx, sy + yy, 1, 1, c);
+                        for xx in 0..48i32 {
+                            if dissolve > 0 && ((xx * 7 + yy * 13) % 16) < dissolve {
+                                continue;
+                            }
+                            let bx = if bflip { 47 - xx } else { xx };
+                            let c = boat[(yy * 48 + bx) as usize];
+                            if c != 0 {
+                                let c = if let Some(ov) = flash_lut.as_deref() {
+                                    ov[c as usize]
+                                } else if !white_lut.is_empty() {
+                                    white_lut[c as usize]
+                                } else if lut_dark {
+                                    dark_lut[c as usize]
+                                } else {
+                                    c
+                                };
+                                scr.fill(sx + xx, sy + yy, 1, 1, c);
+                            }
                         }
                     }
                 }
@@ -5195,35 +5414,88 @@ impl Battle {
                 draw_text(scr, f, bx + 32, by + 8 + k as i32 * 30, name, if *ok { story::TEXT } else { 24 });
             }
         }
+        let draw_popup_scrollbar = |scr: &mut Screen, bx: i32, row_y0: i32, w: i32, n: usize, top: usize, hi: u8| {
+            if n <= LIST_VIS {
+                return;
+            }
+            let row_y1 = row_y0 + LIST_VIS as i32 * LIST_ROW_H;
+            let sx = bx + w - 24;
+            draw_text(scr, f, sx, row_y0 + 2, "▲", if top > 0 { story::NAME } else { 24 });
+            draw_text(scr, f, sx, row_y1 - 18, "▼", if top + LIST_VIS < n { story::NAME } else { 24 });
+            let th = (row_y1 - row_y0 - 40).max(18);
+            scr.fill(sx + 4, row_y0 + 20, 8, th, 31);
+            let max_top = n - LIST_VIS;
+            let bar_h = ((th as usize * LIST_VIS) / n).max(18) as i32;
+            let bar_y = row_y0 + 20 + (((th - bar_h) as usize * top) / max_top) as i32;
+            scr.fill(sx + 4, bar_y, 8, bar_h, hi);
+            super::sortie::rect(scr, sx + 4, bar_y, 8, bar_h, 0x18);
+        };
         if let Phase::ToolList { list, .. } = &self.phase {
-            let (bx, by, w, h) = self.strat_box(list.len());
+            let n = list.len();
+            let (bx, by, w, h) = self.strat_box(n);
+            let hi = crate::palette::nearest(&scr.pal, [208, 176, 112]);
             frame_box(scr, bx, by, w, h);
-            for (k, &inv) in list.iter().enumerate() {
+            draw_text(scr, f, bx + 12, by + 8, "도구 선택", story::NAME);
+            if n > LIST_VIS {
+                let info = format!("{}/{}", (self.list_sel + 1).min(n), n);
+                let rw = story::text_width(&info);
+                draw_text(scr, f, bx + w - 12 - rw, by + 8, &info, story::TEXT);
+            }
+            scr.fill(bx + 8, by + 27, w - 16, 1, 24);
+            let row_y0 = by + 30;
+            let rpad = if n > LIST_VIS { 30 } else { 12 };
+            let top = self.list_top.min(n.saturating_sub(LIST_VIS));
+            for (k, &inv) in list.iter().enumerate().skip(top).take(LIST_VIS) {
+                let ry = row_y0 + (k - top) as i32 * LIST_ROW_H;
+                if k == self.list_sel {
+                    scr.fill(bx + 6, ry, w - 6 - rpad, LIST_ROW_H - 2, hi);
+                }
                 let it = self.inventory[inv].0;
                 let cnt = self.inventory.iter().filter(|x| x.0 == it).count();
                 if let Some(p) = self.icons.item(&self.items, it, &scr.pal) {
-                    scr.blit(&p, bx + 10, by + 6 + k as i32 * 22, Some(0));
+                    scr.blit(&p, bx + 10, ry + 3, Some(0));
                 }
-                draw_text(scr, f, bx + 30, by + 8 + k as i32 * 22, &crate::officer::item_name(&self.items, it), story::TEXT);
-                draw_text(scr, f, bx + w - 60, by + 8 + k as i32 * 22, &format!("×{cnt}"), story::TEXT);
+                draw_text(scr, f, bx + 30, ry + 4, &crate::officer::item_name(&self.items, it), story::TEXT);
+                let cs = format!("×{cnt}");
+                let cw = story::text_width(&cs);
+                draw_text(scr, f, bx + w - rpad - 4 - cw, ry + 4, &cs, story::TEXT);
             }
+            draw_popup_scrollbar(scr, bx, row_y0, w, n, top, hi);
         }
         if let Phase::StratList { unit, list, .. } = &self.phase {
-            let (bx, by, w, h) = self.strat_box(list.len());
+            let n = list.len();
+            let (bx, by, w, h) = self.strat_box(n);
+            let hi = crate::palette::nearest(&scr.pal, [208, 176, 112]);
             frame_box(scr, bx, by, w, h);
+            draw_text(scr, f, bx + 12, by + 8, "책략 선택", story::NAME);
             let mp = self.units[*unit].mp;
-            for (k, sid) in list.iter().enumerate() {
+            let max_mp = self.units[*unit].off.mp_max(&self.items) as i32;
+            let mps = format!("MP {mp}/{max_mp}");
+            let mpw = story::text_width(&mps);
+            draw_text(scr, f, bx + w - 12 - mpw, by + 8, &mps, story::TEXT);
+            scr.fill(bx + 8, by + 27, w - 16, 1, 24);
+            let row_y0 = by + 30;
+            let rpad = if n > LIST_VIS { 30 } else { 12 };
+            let top = self.list_top.min(n.saturating_sub(LIST_VIS));
+            for (k, sid) in list.iter().enumerate().skip(top).take(LIST_VIS) {
+                let ry = row_y0 + (k - top) as i32 * LIST_ROW_H;
+                if k == self.list_sel {
+                    scr.fill(bx + 6, ry, w - 6 - rpad, LIST_ROW_H - 2, hi);
+                }
                 if let Some(st) = self.strat(*sid) {
                     let need = self.strat_mp(*unit, *sid);
-                    let col = if mp >= need { story::TEXT } else { 24 };
+                    let col = if mp >= need && self.strat_block(*unit, *sid).is_none() { story::TEXT } else { 24 };
                     // 책략 아이콘 (원작 MgcIcon.dll, 계통 번호)
                     if let Some(p) = self.icons.pic(super::icons::MAGIC, st.cat as usize * 2, &scr.pal) {
-                        scr.blit(&p, bx + 10, by + 6 + k as i32 * 22, Some(0));
+                        scr.blit(&p, bx + 10, ry + 3, Some(0));
                     }
-                    draw_text(scr, f, bx + 30, by + 8 + k as i32 * 22, &st.name, col);
-                    draw_text(scr, f, bx + w - 80, by + 8 + k as i32 * 22, &format!("MP {:>2}", need), col);
+                    draw_text(scr, f, bx + 30, ry + 4, &st.name, col);
+                    let ns = format!("MP {:>2}", need);
+                    let nw = story::text_width(&ns);
+                    draw_text(scr, f, bx + w - rpad - 4 - nw, ry + 4, &ns, col);
                 }
             }
+            draw_popup_scrollbar(scr, bx, row_y0, w, n, top, hi);
         }
         if let Some((m, _)) = &self.message {
             let mw = (story::text_width(m) + 32).max(220).min(620);
@@ -5876,5 +6148,88 @@ mod tests {
         b.units[u].off.level = 50;
         b.inventory.push((103, 1));
         assert!(b.tool_refusal(0, u).is_some(), "Lv50 부대에는 경험의 열매 사용 불가");
+    }
+
+    #[test]
+    fn menu_pos_strat_scroll_and_naval_boat_rendering() {
+        let Some(mut b) = test_battle() else { return };
+        let (lx, ly) = (b.cols - 1, b.rows - 1);
+        let u = spawn(&mut b, 0, Side::Player, 27, 45, lx, ly);
+        b.focus(lx, ly);
+        let h = b.menu_items(u).len() as i32 * 30 + 4;
+        let (bx, by) = b.menu_pos(u);
+        assert!(bx >= 4 && bx + 120 <= 636, "우측 끝 부대 명령창 가로 범위 초과: bx={bx}");
+        assert!(by >= TOP_BAR + 4 && by + h <= 480 - 6, "최하단 부대 명령창 세로 잘림: by={by}, h={h}");
+
+        // 28개 책략 목록: 방향키·터치 드래그·스크롤바로 전 항목 스크롤 및 선택 가능 검증
+        let list: Vec<u8> = (0..28u8).collect();
+        b.phase = Phase::StratList { unit: u, from: (b.units[u].x, b.units[u].y), list: list.clone() };
+        b.list_top = 0;
+        b.list_sel = 0;
+        let cam_before = b.cam;
+        let cur_before = b.cursor;
+        for _ in 0..15 {
+            b.update_player(&Input { pressed: key::DOWN, held: key::DOWN, ..Default::default() });
+        }
+        assert_eq!(b.list_sel, 15);
+        assert_eq!(b.list_top, 4, "16번째 항목 선택 시 스크롤 위치가 4로 따라와야 함");
+        assert_eq!(b.cam, cam_before, "목록 조작 중 전장 카메라가 움직이면 안 됨");
+        assert_eq!(b.cursor, cur_before, "목록 조작 중 전장 커서가 움직이면 안 됨");
+
+        // 터치·마우스 드래그: 목록 중앙을 누르고 위로 120px(5줄 분량) 끌었다가 놓으면 선택 없이 스크롤만 이동
+        let (sbx, sby, _, _) = b.strat_box(list.len());
+        let start_y = sby + 30 + 5 * LIST_ROW_H + 10;
+        b.update_player(&Input {
+            mouse: Some((sbx + 80, start_y)),
+            click: true,
+            pressed: key::DECIDE,
+            held: key::DECIDE,
+            ..Default::default()
+        });
+        b.update_player(&Input {
+            mouse: Some((sbx + 80, start_y - 5 * LIST_ROW_H)),
+            held: key::DECIDE,
+            ..Default::default()
+        });
+        b.update_player(&Input {
+            mouse: Some((sbx + 80, start_y - 5 * LIST_ROW_H)),
+            ..Default::default()
+        });
+        assert_eq!(b.list_top, 9, "위로 5줄 드래그 시 list_top=9 로 스크롤되어야 함");
+        assert!(matches!(b.phase, Phase::StratList { .. }), "드래그 후 손을 뗐을 때 실수로 책략이 선택되면 안 됨");
+
+        // 수전 선박 렌더링 (대하 terrain=13): MARK.E5 를 읽어들여 4방향 모두 목선 픽셀이 그려지는지 검증
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if let Ok(mark) = std::fs::read(data_dir.join("MARK.E5")) {
+            b.mark = mark.into();
+            b.units[u].x = 2;
+            b.units[u].y = 2;
+            b.units[u].px = (2 * CELL) as f32;
+            b.units[u].py = (2 * CELL) as f32;
+            b.units[u].fade = 16;
+            b.units[u].sprite = Some(Rc::new(Pic { w: 48, h: 48 * 11, px: vec![18; 48 * 48 * 11] }));
+            b.cam = (0, 0);
+            b.phase = Phase::PlayerIdle;
+            let idx = (2 * b.cols + 2) as usize;
+            for dir in 0..4u8 {
+                b.units[u].dir = dir;
+                b.terrain[idx] = 0;
+                let mut scr_land = Screen::default();
+                b.render(&mut scr_land, None, 0);
+                b.terrain[idx] = 13; // 대하(수전 물 지형)
+                let mut scr_water = Screen::default();
+                b.render(&mut scr_water, None, 0);
+                let mut diff = 0usize;
+                for yy in 0..48usize {
+                    for xx in 0..48usize {
+                        let p = (2 * 48 + yy) * 640 + (2 * 48 + xx);
+                        if scr_land.px[p] != scr_water.px[p] {
+                            diff += 1;
+                        }
+                    }
+                }
+                assert!(diff > 300, "대하(13) 위 방향 {dir} 에서 선박·선체 마스크가 렌더링되어야 함 (diff={diff})");
+            }
+        }
     }
 }
