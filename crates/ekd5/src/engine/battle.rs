@@ -145,11 +145,25 @@ impl Unit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeploySlot {
+    pub sortie_idx: usize,
+    pub x: i32,
+    pub y: i32,
+    pub dir: u8,
+    pub hidden: bool,
+    pub fixed: bool,
+    pub default_person: Option<usize>,
+    pub cur_person: Option<usize>,
+}
+
 /// 전투 단계
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     /// 스크립트 진행 중 (입력 없음)
     Script,
+    /// 전투 시작 전 출진 부대 위치 직접 배치 (고정 장수 제외 자유 교체·기본 배치·랜덤 배치)
+    Deploy,
     PlayerIdle,
     Selected { unit: usize, cells: Vec<(i32, i32)> },
     /// 조작할 수 없는 부대(적·우군·행동을 마친 아군)의 이동 범위 보기 (원작 FUN_0043f648: 누르면 범위를 칠하고 다음 누름에 닫음)
@@ -292,12 +306,25 @@ pub struct Battle {
     /// 대사/해설 겹쳐 그리기용
     pub ui: story::Story,
     pub slots: Vec<(i32, i32)>,
+    /// 절 0 이동(op32 방식 1) 반영 후 실제 시작 칸 좌표
+    pub slot_pos: Vec<(i32, i32)>,
     /// 출진 칸이 실제 대본에서 지정되었는가 ((0, 0) 모서리 배치 S_13 10번 칸과 빈 뒤쪽 칸 구분)
     pub slot_used: Vec<bool>,
     /// 출진 칸이 '나중에 등장' 인가 (원작 op4b 마지막 인자 1 → op4c 방식 1 출진 번호로 불러냄)
     pub slot_hidden: Vec<bool>,
+    /// 절 0 등장(op4c 방식 1) 이후에도 여전히 숨겨져 있는 원군·복병 칸인가
+    pub slot_cur_hidden: Vec<bool>,
     /// 출진 칸 방향 (원작 op4b 인자 3, 우리 방향 값으로)
     pub slot_dir: Vec<u8>,
+    /// 절 0 에서 인물 번호로 직접 이동시킨 조조군 장수 (고정 배치 판정 보조)
+    pub s0_scripted_pids: Vec<usize>,
+    /// 전투 시작 전 배치 슬롯 목록 (비어 있지 않으면 배치 단계 진행 중)
+    pub deploy_slots: Vec<DeploySlot>,
+    pub deploy_sel: Option<usize>,
+    pub deploy_focus_idx: usize,
+    pub deploy_hover_btn: Option<u8>,
+    /// 배치 완료 직후 재생할 "작전개시" 연출 대기 여부
+    pub pending_intro: bool,
     pub targets: Vec<usize>,
     /// 승리 목표 장수 (원작 op45 인자 5 → +0x3d04/06: 이 장수가 퇴각하면 승리) · 패배 목표 장수 (인자 7 → +0x3d08/0a: 대개 조조)
     pub win_target: Option<usize>,
@@ -587,9 +614,17 @@ impl Battle {
             cursor: (0, 0),
             ui: story::Story::default(),
             slots: vec![(0, 0); 16],
+            slot_pos: vec![(0, 0); 16],
             slot_used: vec![false; 16],
             slot_hidden: vec![false; 16],
+            slot_cur_hidden: vec![false; 16],
             slot_dir: vec![0; 16],
+            s0_scripted_pids: Vec::new(),
+            deploy_slots: Vec::new(),
+            deploy_sel: None,
+            deploy_focus_idx: 0,
+            deploy_hover_btn: None,
+            pending_intro: false,
             targets: Vec::new(),
             win_target: None,
             level_bias: 0,
@@ -2980,8 +3015,13 @@ impl Battle {
                         }
                         if *moved && !modal_sys {
                             let (mw, mh) = (self.cols * CELL, self.rows * CELL);
+                            let (min_y, max_y) = if !self.deploy_slots.is_empty() {
+                                (-TOP_BAR - 24, (mh - 376).max(-TOP_BAR))
+                            } else {
+                                (-TOP_BAR, (mh - 480).max(-TOP_BAR))
+                            };
                             self.cam.0 = (*cx - (mx - *sx)).clamp(0, (mw - 640).max(0));
-                            self.cam.1 = (*cy - (my - *sy)).clamp(-TOP_BAR, (mh - 480).max(-TOP_BAR));
+                            self.cam.1 = (*cy - (my - *sy)).clamp(min_y, max_y);
                         }
                     }
                 }
@@ -3038,21 +3078,21 @@ impl Battle {
         if let Some(c) = tapped {
             self.cursor = c;
         }
-        // 길게 누르기·오른쪽 클릭: 그 부대의 장수 정보
-        if inp.alt && matches!(self.phase, Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. }) {
+        // 길게 누르기·오른쪽 클릭: 그 부대의 장수 정보 (배치 단계에서는 원군·복병 부대도 확인 가능)
+        if inp.alt && matches!(self.phase, Phase::Deploy | Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. }) {
             if let Some(u) = inp.mouse.and_then(|(mx, my)| {
                 let c = self.cell_at_screen(mx, my);
-                self.at(c.0, c.1)
+                self.deploy_unit_at(c).or_else(|| self.at(c.0, c.1))
             }) {
-                self.phase = Phase::PlayerIdle;
+                self.phase = self.idle_phase();
                 self.open_info = Some(u);
                 self.suppress_tap = true;
                 self.drag = None;
                 return false;
             }
         }
-        // 위쪽 띠 [메뉴] (원작 메뉴 막대) = 웹 오른쪽 메뉴 버튼: 부대를 고른 중·범위 보기 중이어도 바로 메뉴
-        if matches!(self.phase, Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. }) {
+        // 위쪽 띠 [메뉴] (원작 메뉴 막대) = 웹 오른쪽 메뉴 버튼: 부대를 고른 중·범위 보기 중·배치 중이어도 바로 메뉴
+        if matches!(self.phase, Phase::Deploy | Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. }) {
             let menu_tap = tapped.is_some() && inp.mouse.is_some_and(|(mx, my)| my < 26 && mx >= 560);
             if menu_tap || std::mem::take(&mut self.open_menu) {
                 self.phase = self.sys_menu();
@@ -3060,6 +3100,87 @@ impl Battle {
             }
         }
         match self.phase.clone() {
+            Phase::Deploy => {
+                self.deploy_hover_btn = None;
+                if inp.hover && inp.held & key::DECIDE == 0 {
+                    if let Some((mx, my)) = inp.mouse {
+                        self.deploy_hover_btn = Self::deploy_btn_at(mx, my);
+                        if self.deploy_hover_btn.is_none() && !(mx >= 408 && my >= 384) {
+                            let c = self.cell_at_screen(mx, my);
+                            if let Some(u) = self.deploy_unit_at(c).or_else(|| self.at(c.0, c.1)) {
+                                self.info_unit = Some((u, 45));
+                            }
+                        }
+                    }
+                }
+                if cancel {
+                    if self.deploy_sel.take().is_some() {
+                        self.sounds.push("SE01.WAV".into());
+                    } else if inp.mouse.is_none() {
+                        // 키보드 전용 조작: 아무것도 선택하지 않은 상태에서 취소 키를 누르면 배치 명령 창 표시
+                        self.phase = self.sys_deploy_menu();
+                    }
+                    return false;
+                }
+                if let Some(c) = tapped {
+                    if let Some((mx, my)) = inp.mouse {
+                        if let Some(btn) = Self::deploy_btn_at(mx, my) {
+                            match btn {
+                                0 => self.reset_deploy_default(),
+                                1 => self.randomize_deploy(),
+                                2 => self.cycle_deploy_focus(),
+                                _ => self.finish_deploy(),
+                            }
+                            return false;
+                        }
+                        if mx >= 408 && my >= 384 {
+                            return false;
+                        }
+                        let has_box = self.deploy_sel.and_then(|i| self.deploy_slots.get(i)).and_then(|s| s.cur_person).is_some() || self.info_unit.is_some();
+                        if has_box && mx < 404 && my >= 384 {
+                            return false;
+                        }
+                    }
+                    if let Some(idx) = self.deploy_slots.iter().position(|s| s.x == c.0 && s.y == c.1) {
+                        if let Some(pid) = self.deploy_slots[idx].cur_person {
+                            if let Some(u) = self.unit_of(pid) {
+                                self.info_unit = Some((u, 180));
+                            }
+                        }
+                        if self.deploy_slots[idx].fixed {
+                            self.sounds.push("SE01.WAV".into());
+                            self.message = Some(("조조 및 필수 출진 장수는 자리가 고정되어 있습니다".into(), 50));
+                        } else {
+                            match self.deploy_sel {
+                                None => {
+                                    if self.deploy_slots[idx].cur_person.is_some() {
+                                        self.deploy_sel = Some(idx);
+                                        self.sounds.push("SE02.WAV".into());
+                                    } else {
+                                        self.message = Some(("먼저 옮길 장수를 선택하세요".into(), 40));
+                                    }
+                                }
+                                Some(prev) if prev == idx => {
+                                    self.deploy_sel = None;
+                                    self.sounds.push("SE01.WAV".into());
+                                }
+                                Some(prev) => {
+                                    self.try_swap_deploy(prev, idx);
+                                }
+                            }
+                        }
+                    } else if let Some(u) = self.at(c.0, c.1) {
+                        self.info_unit = Some((u, 150));
+                        if self.deploy_sel.is_some() {
+                            self.message = Some(("파란색 배치 가능 자리를 선택하세요".into(), 40));
+                        }
+                    } else if self.deploy_sel.is_some() {
+                        self.message = Some(("파란색 배치 가능 자리를 선택하세요".into(), 40));
+                    } else if inp.mouse.is_none() {
+                        self.phase = self.sys_deploy_menu();
+                    }
+                }
+            }
             Phase::PlayerIdle => {
                 if let Some(c) = tapped {
                     if let Some(u) = self.at(c.0, c.1) {
@@ -3077,7 +3198,17 @@ impl Battle {
                 let tap_any = tapped.is_some() || inp.pressed & key::DECIDE != 0;
                 match list.update(inp, tap_any) {
                     super::ui::Pick::Cancel => {
-                        self.phase = if kind == 0 { Phase::PlayerIdle } else { self.sys_menu() };
+                        self.phase = if kind == 0 || kind == 9 { self.idle_phase() } else { self.sys_menu() };
+                    }
+                    super::ui::Pick::Row(k) if kind == 9 => {
+                        self.phase = Phase::Deploy;
+                        match k {
+                            0 => self.finish_deploy(),
+                            1 => self.randomize_deploy(),
+                            2 => self.reset_deploy_default(),
+                            3 => self.cycle_deploy_focus(),
+                            _ => {}
+                        }
                     }
                     super::ui::Pick::Row(k) if kind == 0 => {
                         self.phase = match k {
@@ -3088,9 +3219,9 @@ impl Battle {
                             // 전투 보상 (리메이크 추가): 스크립트를 읽어야 하니 엔진이 창을 만듦 (reward.rs)
                             4 => {
                                 self.want_rewards = true;
-                                Phase::PlayerIdle
+                                self.idle_phase()
                             }
-                            5 => {
+                            5 if self.deploy_slots.is_empty() => {
                                 // 미실행 부대 검색: 다음 행동 안 한 조조군 부대로
                                 let list: Vec<usize> = self.alive(Side::Player).filter(|&i| !self.units[i].acted).collect();
                                 let cur = self.at(self.cursor.0, self.cursor.1);
@@ -3103,11 +3234,11 @@ impl Battle {
                                 }
                                 Phase::PlayerIdle
                             }
-                            6 => {
+                            6 if self.deploy_slots.is_empty() => {
                                 self.end_player_turn();
                                 return true;
                             }
-                            _ => Phase::PlayerIdle,
+                            _ => self.idle_phase(),
                         };
                     }
                     super::ui::Pick::Row(k) if kind == 1 => {
@@ -3115,10 +3246,14 @@ impl Battle {
                         if let Some(&i) = units.get(k) {
                             let (x, y) = (self.units[i].x, self.units[i].y);
                             self.cursor = (x, y);
-                            self.focus(x, y);
+                            if !self.deploy_slots.is_empty() {
+                                self.focus_deploy(x, y);
+                            } else {
+                                self.focus(x, y);
+                            }
                             self.info_unit = Some((i, 90));
                         }
-                        self.phase = Phase::PlayerIdle;
+                        self.phase = self.idle_phase();
                     }
                     super::ui::Pick::Row(k) if kind == 5 => {
                         // 전투 보상: 칸 조건이면 그 칸으로
@@ -3126,8 +3261,12 @@ impl Battle {
                             Some(&c) if c != usize::MAX => {
                                 let (x, y) = ((c >> 8) as i32, (c & 0xFF) as i32);
                                 self.cursor = (x, y);
-                                self.focus(x, y);
-                                self.phase = Phase::PlayerIdle;
+                                if !self.deploy_slots.is_empty() {
+                                    self.focus_deploy(x, y);
+                                } else {
+                                    self.focus(x, y);
+                                }
+                                self.phase = self.idle_phase();
                             }
                             _ => self.phase = Phase::Sys { kind, list, units },
                         }
@@ -4944,6 +5083,67 @@ impl Battle {
                 self.mark_pic(scr, 0xCC0, 48, 48, x * CELL - self.cam.0, y * CELL - self.cam.1);
             }
         }
+        // 전투 시작 전 배치 가능 자리·고정 자리·원군 자리 표시
+        if !self.deploy_slots.is_empty() {
+            let c_tint = 9u8; // 하늘색 반투명 바탕 (고정 시스템 팔레트 [166,202,240])
+            let c_free = 254u8; // 선명한 하늘색 테두리 ([0,255,255])
+            let c_fix = 251u8; // 선명한 노란색 고정 테두리 ([255,255,0])
+            let c_sel = 250u8; // 선명한 연두색 선택 테두리 ([0,255,0])
+            let pulse = ((tick / 10) & 1) == 0;
+            for (idx, s) in self.deploy_slots.iter().enumerate() {
+                let (sx, sy) = (s.x * CELL - self.cam.0, s.y * CELL - self.cam.1);
+                if sx <= -CELL || sx >= 640 || sy <= -CELL || sy >= 480 {
+                    continue;
+                }
+                if !s.fixed {
+                    let tc = if self.deploy_sel == Some(idx) { c_sel } else { c_tint };
+                    for yy in (sy + 2).max(0)..(sy + CELL - 2).min(480) {
+                        for xx in (sx + 2).max(0)..(sx + CELL - 2).min(640) {
+                            if ((xx + yy) & 1) == 0 || self.deploy_sel == Some(idx) {
+                                let pi = yy as usize * 640 + xx as usize;
+                                scr.glaze.push((pi as u32, scr.px[pi], tc));
+                            }
+                        }
+                    }
+                }
+                // 숨겨진 원군·복병 자리 부대 미리 보기 (반투명)
+                if s.hidden {
+                    if let Some(u) = s.cur_person.and_then(|p| self.unit_of(p)) {
+                        if let Some(sp) = &self.units[u].sprite {
+                            let step = ((tick / 16) % 2) as usize;
+                            let (fr, fl) = match s.dir {
+                                0 => (step, false),
+                                1 => (2 + step, false),
+                                2 => (4 + step, false),
+                                _ => (4 + step, true),
+                            };
+                            for yy in 0..48i32 {
+                                for xx in 0..48i32 {
+                                    let sxp = if fl { 47 - xx } else { xx };
+                                    let c = sp.px.get(((fr as i32 * 48 + yy) * 48 + sxp) as usize).copied().unwrap_or(0);
+                                    if c != 0 && sx + xx >= 0 && sx + xx < 640 && sy + yy >= 0 && sy + yy < 480 {
+                                        let pi = (sy + yy) as usize * 640 + (sx + xx) as usize;
+                                        scr.glaze.push((pi as u32, scr.px[pi], c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let bc = if self.deploy_sel == Some(idx) {
+                    if pulse { 0x12 } else { c_sel }
+                } else if s.fixed {
+                    c_fix
+                } else {
+                    c_free
+                };
+                let bw = if self.deploy_sel == Some(idx) { 3 } else { 2 };
+                scr.fill(sx, sy, CELL, bw, bc);
+                scr.fill(sx, sy + CELL - bw, CELL, bw, bc);
+                scr.fill(sx, sy, bw, CELL, bc);
+                scr.fill(sx + CELL - bw, sy, bw, CELL, bc);
+            }
+        }
         // 색 바꾸기 표 (원작 FUN_00432a30 어둡게: 각 채널 −4 / FUN_00432aee 독: 빨강·파랑 −6, 초록 그대로; 4비트 단위)
         let tint = |pal: &crate::palette::Palette, dr: u8, dg: u8, db: u8| -> Vec<u8> {
             (0..256usize)
@@ -5362,14 +5562,51 @@ impl Battle {
         if let Some((x, y, s, _)) = &self.popup {
             draw_text(scr, f, *x, *y, s, 251);
         }
+        // 전투 시작 전 배치 칸 이름표·고정/원군 표식
+        if !self.deploy_slots.is_empty() {
+            let c_free = 254u8;
+            let c_fix = 251u8;
+            let c_sel = 250u8;
+            for (idx, s) in self.deploy_slots.iter().enumerate() {
+                let (sx, sy) = (s.x * CELL - self.cam.0, s.y * CELL - self.cam.1);
+                if sx <= -CELL || sx >= 640 || sy < TOP_BAR - 8 || sy >= 480 {
+                    continue;
+                }
+                if s.fixed {
+                    story::draw_text_outlined(scr, f, sx + 8, sy + 1, "고정", c_fix, 0x18);
+                } else if s.hidden {
+                    story::draw_text_outlined(scr, f, sx + 8, sy + 1, "원군", c_free, 0x18);
+                }
+                if let Some(pid) = s.cur_person {
+                    let nm = self.unit_display_name(pid);
+                    let nw = story::text_width(&nm);
+                    let fg = if self.deploy_sel == Some(idx) { c_sel } else if s.fixed { c_fix } else { 0x12 };
+                    story::draw_text_outlined(scr, f, sx + (48 - nw) / 2, sy + 31, &nm, fg, 0x18);
+                } else if !s.fixed {
+                    let nw = story::text_width("빈칸");
+                    story::draw_text_outlined(scr, f, sx + (48 - nw) / 2, sy + 16, "빈칸", c_free, 0x18);
+                }
+            }
+        }
         // 위 정보 띠
         frame_box(scr, 0, 0, 640, 24);
-        let side_name = match &self.phase {
-            Phase::Ai { side: Side::Enemy, .. } | Phase::TurnBanner { side: Side::Enemy, .. } => "적군",
-            Phase::Ai { side: Side::Ally, .. } | Phase::TurnBanner { side: Side::Ally, .. } => "우군",
-            _ => "아군",
-        };
-        draw_text(scr, f, 8, 4, &format!("{}턴/{}  {}", self.turn, self.turn_limit, side_name), story::TEXT);
+        if !self.deploy_slots.is_empty() {
+            let prompt = if let Some(sel_i) = self.deploy_sel {
+                let who = self.deploy_slots.get(sel_i).and_then(|s| s.cur_person).map(|p| self.unit_display_name(p)).unwrap_or_default();
+                format!("출진 배치: [{who}] 선택됨 — 바꿀 파란 자리를 누르세요")
+            } else {
+                let n_mov = self.deploy_slots.iter().filter(|s| !s.fixed).count();
+                format!("출진 배치 (자유 {n_mov}칸) — 파란 칸 장수를 눌러 위치 변경")
+            };
+            draw_text(scr, f, 8, 4, &prompt, story::NAME);
+        } else {
+            let side_name = match &self.phase {
+                Phase::Ai { side: Side::Enemy, .. } | Phase::TurnBanner { side: Side::Enemy, .. } => "적군",
+                Phase::Ai { side: Side::Ally, .. } | Phase::TurnBanner { side: Side::Ally, .. } => "우군",
+                _ => "아군",
+            };
+            draw_text(scr, f, 8, 4, &format!("{}턴/{}  {}", self.turn, self.turn_limit, side_name), story::TEXT);
+        }
         // 날씨 (원작은 따로 216×50 날씨 창 — 맵을 가리지 않게 위 띠 안에 줄여서, 4장을 0.5초마다)
         if let Some((_, d)) = &self.weather_pic {
             let (wx, wy, ww, wh) = WEATHER_WIN;
@@ -5382,24 +5619,51 @@ impl Battle {
             }
             super::sortie::rect(scr, wx - 1, wy - 1, ww + 2, wh + 2, 0x18);
         }
-        if !self.objective.is_empty() {
+        if self.deploy_slots.is_empty() && !self.objective.is_empty() {
             let ow = story::text_width(&self.objective);
             let ox = (WEATHER_WIN.0 - 8 - ow).min(200).max(144);
             draw_text(scr, f, ox, 4, &self.objective, story::NAME);
         }
-        if matches!(self.phase, Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. } | Phase::Sys { .. }) {
+        if matches!(self.phase, Phase::Deploy | Phase::PlayerIdle | Phase::Selected { .. } | Phase::Peek { .. } | Phase::Sys { .. }) {
             draw_text(scr, f, 568, 4, "[메뉴]", story::NAME);
         }
         // 선택된 부대 정보
         let sel = match &self.phase {
+            Phase::Deploy => self.deploy_sel.and_then(|i| self.deploy_slots.get(i)).and_then(|s| s.cur_person).and_then(|p| self.unit_of(p)),
             Phase::Selected { unit, .. } | Phase::Peek { unit, .. } | Phase::Menu { unit, .. } | Phase::Targeting { unit, .. } | Phase::Moving { unit, .. } | Phase::StratList { unit, .. } | Phase::StratTarget { unit, .. } | Phase::ToolList { unit, .. } | Phase::ToolTarget { unit, .. } => Some(*unit),
             _ => None,
         };
-        if let Some(u) = sel.or(self.info_unit.filter(|_| matches!(self.phase, Phase::PlayerIdle) && self.dmg_win.is_none()).map(|x| x.0)) {
+        if let Some(u) = sel.or(self.info_unit.filter(|_| matches!(self.phase, Phase::Deploy | Phase::PlayerIdle) && self.dmg_win.is_none()).map(|x| x.0)) {
             self.draw_unit_box(scr, f, u);
         }
         if let Some((u, t)) = self.info_unit {
             self.info_unit = (t > 1 && sel.is_none()).then_some((u, t - 1));
+        }
+        if matches!(self.phase, Phase::Deploy) {
+            let hi = crate::palette::nearest(&scr.pal, [208, 176, 112]);
+            let acc = crate::palette::nearest(&scr.pal, [184, 136, 64]);
+            frame_box(scr, 408, 384, 232, 96);
+            for (bi, (bx, by, bw, bh, label, primary)) in [
+                (0u8, (416, 392, 104, 36, "기본 배치", false)),
+                (1u8, (528, 392, 104, 36, "랜덤 배치", false)),
+                (2u8, (416, 436, 96, 36, "다음 자리", false)),
+                (3u8, (520, 436, 112, 36, "전투 시작", true)),
+            ] {
+                frame_box(scr, bx, by, bw, bh);
+                if self.deploy_hover_btn == Some(bi) {
+                    scr.fill(bx + 3, by + 3, bw - 6, bh - 6, hi);
+                } else if primary {
+                    scr.fill(bx + 3, by + 3, bw - 6, bh - 6, acc);
+                    super::sortie::rect(scr, bx + 2, by + 2, bw - 4, bh - 4, story::NAME);
+                }
+                let tw = story::text_width(label);
+                let col = if primary && self.deploy_hover_btn != Some(bi) { 0x12 } else { story::TEXT };
+                if primary && self.deploy_hover_btn != Some(bi) {
+                    story::draw_text_outlined(scr, f, bx + (bw - tw) / 2, by + 10, label, 0x12, 0x18);
+                } else {
+                    draw_text(scr, f, bx + (bw - tw) / 2, by + 10, label, col);
+                }
+            }
         }
         if let Phase::Menu { unit, .. } = &self.phase {
             let (bx, by) = self.menu_pos(*unit);
@@ -5500,11 +5764,12 @@ impl Battle {
         if let Some((m, _)) = &self.message {
             let mw = (story::text_width(m) + 32).max(220).min(620);
             let mx = 320 - mw / 2;
-            frame_box(scr, mx, 440, mw, 32);
-            draw_text(scr, f, mx + 16, 448, m, story::TEXT);
+            let my = if !self.deploy_slots.is_empty() { 344 } else { 440 };
+            frame_box(scr, mx, my, mw, 32);
+            draw_text(scr, f, mx + 16, my + 8, m, story::TEXT);
         }
         match &self.phase {
-            Phase::TurnBanner { side, t } if *side != Side::Ally && self.banner.is_some() => {
+            Phase::TurnBanner { side, t } if *side != Side::Ally && self.banner.is_some() && self.intro.is_none() => {
                 // 원작 FUN_0044cc86: 맵을 바둑판으로 덮음 (아군 0x2d / 적군 0x3f), 가운데 큰 글자
                 // 층 (2, 0x2a·0x3a) (1, 0x24·0x35) 위 0x12. 아군은 10단위 뒤 아래에 "제 n턴" (2, 0x1f) (1, 0x18)
                 let enemy = *side == Side::Enemy;
@@ -5551,6 +5816,17 @@ impl Battle {
                     Side::Enemy => 0xAC,
                 };
                 scr.fill(x + u.x * 6 + 1, y + u.y * 6 + 1, 4, 4, c);
+            }
+            if !self.deploy_slots.is_empty() {
+                let c_free = 254u8;
+                for (idx, s) in self.deploy_slots.iter().enumerate() {
+                    if s.hidden && !s.fixed {
+                        scr.fill(x + s.x * 6 + 1, y + s.y * 6 + 1, 4, 4, c_free);
+                    }
+                    if self.deploy_sel == Some(idx) && ((tick / 8) & 1) == 0 {
+                        scr.fill(x + s.x * 6, y + s.y * 6, 6, 6, 0x12);
+                    }
+                }
             }
             let (vx, vy) = (x + self.cam.0 * 6 / CELL, y + self.cam.1 * 6 / CELL);
             let (vw, vh) = (640 * 6 / CELL, 480 * 6 / CELL);
@@ -5650,10 +5926,280 @@ impl Battle {
     fn sys_menu(&self) -> Phase {
         let mut l = super::ui::ListBox::new("메뉴", 240);
         l.y = 80;
-        for t in ["장수 일람", "소유 아이템 일람", "지형 정보 일람", "승리 조건", "전투 보상", "미실행 부대 검색", "턴 종료"] {
-            l.push(t, "", true);
+        let started_turn = self.deploy_slots.is_empty();
+        for (k, t) in ["장수 일람", "소유 아이템 일람", "지형 정보 일람", "승리 조건", "전투 보상", "미실행 부대 검색", "턴 종료"].into_iter().enumerate() {
+            l.push(t, "", k < 5 || started_turn);
         }
         Phase::Sys { kind: 0, list: Box::new(l), units: Vec::new() }
+    }
+
+    fn sys_deploy_menu(&self) -> Phase {
+        let mut l = super::ui::ListBox::new("출진 배치", 220);
+        l.y = 120;
+        for t in ["전투 시작", "랜덤 배치", "기본 배치", "다음 자리", "계속 배치"] {
+            l.push(t, "", true);
+        }
+        Phase::Sys { kind: 9, list: Box::new(l), units: Vec::new() }
+    }
+
+    pub fn idle_phase(&self) -> Phase {
+        if self.deploy_slots.is_empty() {
+            Phase::PlayerIdle
+        } else {
+            Phase::Deploy
+        }
+    }
+
+    fn deploy_btn_at(mx: i32, my: i32) -> Option<u8> {
+        for (bi, (x, y, w, h)) in [
+            (0u8, (416, 392, 104, 36)),
+            (1u8, (528, 392, 104, 36)),
+            (2u8, (416, 436, 96, 36)),
+            (3u8, (520, 436, 112, 36)),
+        ] {
+            if mx >= x && mx < x + w && my >= y && my < y + h {
+                return Some(bi);
+            }
+        }
+        None
+    }
+
+    pub fn focus_deploy(&mut self, x: i32, y: i32) {
+        let (mw, mh) = (self.cols * CELL, self.rows * CELL);
+        self.cam.0 = (x * CELL + CELL / 2 - 320).clamp(0, (mw - 640).max(0));
+        self.cam.1 = (y * CELL + CELL / 2 - 200).clamp(-TOP_BAR - 24, (mh - 376).max(-TOP_BAR));
+    }
+
+    fn deploy_unit_at(&self, c: (i32, i32)) -> Option<usize> {
+        if self.deploy_slots.is_empty() {
+            return None;
+        }
+        self.deploy_slots
+            .iter()
+            .find(|s| s.x == c.0 && s.y == c.1)
+            .and_then(|s| s.cur_person)
+            .and_then(|p| self.unit_of(p))
+    }
+
+    /// 전투 시작 전 배치 단계 준비: 바꿀 수 있는 비고정 장수·자리가 있으면 true 와 함께 Phase::Deploy 진입
+    pub fn start_deploy(&mut self, forced_pids: &[usize], max_slots: usize) -> bool {
+        if std::env::var("EKD5_NODEPLOY").is_ok() {
+            return false;
+        }
+        let mut slots = Vec::new();
+        for (k, &pid) in self.sortie.iter().enumerate() {
+            let Some(u) = self.unit_of(pid) else { continue };
+            let un = &self.units[u];
+            let fixed = pid == 0 || forced_pids.contains(&pid) || self.s0_scripted_pids.contains(&pid);
+            slots.push(DeploySlot {
+                sortie_idx: k,
+                x: un.x,
+                y: un.y,
+                dir: un.dir,
+                hidden: !un.visible,
+                fixed,
+                default_person: Some(pid),
+                cur_person: Some(pid),
+            });
+        }
+        let cap = max_slots.min(15);
+        if self.sortie.len() < cap {
+            for k in self.sortie.len()..cap {
+                if !self.slot_used.get(k).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (mut x, mut y) = self.slot_pos.get(k).copied().unwrap_or_else(|| self.slots.get(k).copied().unwrap_or((0, 0)));
+                let hidden = self.slot_cur_hidden.get(k).copied().unwrap_or(false);
+                let dir = self.slot_dir.get(k).copied().unwrap_or(0);
+                if !hidden && (self.occupied(x, y) || slots.iter().any(|s| !s.hidden && s.x == x && s.y == y)) {
+                    let mut found = None;
+                    for d in [(0, -1), (1, 0), (0, 1), (-1, 0), (-1, -1), (1, -1), (1, 1), (-1, 1)] {
+                        let (nx, ny) = (x + d.0, y + d.1);
+                        if nx >= 0
+                            && ny >= 0
+                            && nx < self.cols
+                            && ny < self.rows
+                            && !self.occupied(nx, ny)
+                            && !slots.iter().any(|s| !s.hidden && s.x == nx && s.y == ny)
+                        {
+                            found = Some((nx, ny));
+                            break;
+                        }
+                    }
+                    let Some(pos) = found else { continue };
+                    (x, y) = pos;
+                }
+                while self.sortie.len() <= k {
+                    self.sortie.push(usize::MAX);
+                }
+                slots.push(DeploySlot {
+                    sortie_idx: k,
+                    x,
+                    y,
+                    dir,
+                    hidden,
+                    fixed: false,
+                    default_person: None,
+                    cur_person: None,
+                });
+            }
+        }
+        let mov_officers = slots.iter().filter(|s| !s.fixed && s.default_person.is_some()).count();
+        let mov_slots = slots.iter().filter(|s| !s.fixed).count();
+        if mov_officers == 0 || mov_slots < 2 {
+            return false;
+        }
+        self.deploy_slots = slots;
+        self.deploy_sel = None;
+        self.deploy_focus_idx = 0;
+        self.deploy_hover_btn = None;
+        if let Some(first) = self.deploy_slots.iter().find(|s| !s.fixed && s.cur_person.is_some()).or_else(|| self.deploy_slots.first()).cloned() {
+            self.cursor = (first.x, first.y);
+            self.focus_deploy(first.x, first.y);
+            if let Some(u) = first.cur_person.and_then(|p| self.unit_of(p)) {
+                self.info_unit = Some((u, 180));
+            }
+        }
+        self.phase = Phase::Deploy;
+        true
+    }
+
+    fn can_occupy_slot(&self, pid: Option<usize>, slot: &DeploySlot) -> bool {
+        let Some(pid) = pid else { return true };
+        let Some(u) = self.unit_of(pid) else { return false };
+        slot.hidden || self.move_cost_of(u, slot.x, slot.y).is_some()
+    }
+
+    pub fn apply_deploy_slots(&mut self) {
+        let snap = self.deploy_slots.clone();
+        for s in &snap {
+            while self.sortie.len() <= s.sortie_idx {
+                self.sortie.push(usize::MAX);
+            }
+            self.sortie[s.sortie_idx] = s.cur_person.unwrap_or(usize::MAX);
+            if let Some(u) = s.cur_person.and_then(|p| self.unit_of(p)) {
+                let un = &mut self.units[u];
+                un.x = s.x;
+                un.y = s.y;
+                un.px = (s.x * CELL) as f32;
+                un.py = (s.y * CELL) as f32;
+                un.dir = s.dir;
+                un.visible = !s.hidden;
+                un.fade = 16;
+                un.path.clear();
+            }
+        }
+        self.ai_dirty = true;
+    }
+
+    pub fn try_swap_deploy(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.deploy_slots.len() || b >= self.deploy_slots.len() {
+            self.deploy_sel = None;
+            return false;
+        }
+        if self.deploy_slots[a].fixed || self.deploy_slots[b].fixed {
+            self.sounds.push("SE01.WAV".into());
+            self.message = Some(("고정 배치 장수는 옮길 수 없습니다".into(), 45));
+            return false;
+        }
+        let pa = self.deploy_slots[a].cur_person;
+        let pb = self.deploy_slots[b].cur_person;
+        if !self.can_occupy_slot(pa, &self.deploy_slots[b]) || !self.can_occupy_slot(pb, &self.deploy_slots[a]) {
+            self.sounds.push("SE01.WAV".into());
+            self.message = Some(("해당 병종이 설 수 없는 지형입니다".into(), 50));
+            return false;
+        }
+        self.deploy_slots[a].cur_person = pb;
+        self.deploy_slots[b].cur_person = pa;
+        self.deploy_sel = None;
+        self.apply_deploy_slots();
+        let (bx, by) = (self.deploy_slots[b].x, self.deploy_slots[b].y);
+        self.cursor = (bx, by);
+        if let Some(u) = self.deploy_slots[b].cur_person.and_then(|p| self.unit_of(p)) {
+            self.info_unit = Some((u, 180));
+        }
+        self.sounds.push("SE02.WAV".into());
+        true
+    }
+
+    pub fn reset_deploy_default(&mut self) {
+        for s in &mut self.deploy_slots {
+            s.cur_person = s.default_person;
+        }
+        self.deploy_sel = None;
+        self.apply_deploy_slots();
+        self.sounds.push("SE02.WAV".into());
+        self.message = Some(("원래 출진 순서대로 배치했습니다".into(), 45));
+    }
+
+    pub fn randomize_deploy(&mut self) {
+        let mov: Vec<usize> = (0..self.deploy_slots.len()).filter(|&i| !self.deploy_slots[i].fixed).collect();
+        if mov.len() < 2 {
+            return;
+        }
+        self.rng = self.rng.wrapping_add(self.anim_tick.wrapping_mul(0x9E37_79B9) | 1);
+        let prev: Vec<Option<usize>> = mov.iter().map(|&i| self.deploy_slots[i].cur_person).collect();
+        let mut chosen = prev.clone();
+        let can_differ = {
+            let mut distinct = prev.clone();
+            distinct.dedup();
+            distinct.len() >= 2
+        };
+        for attempt in 0..48 {
+            let mut cand = prev.clone();
+            for i in (1..cand.len()).rev() {
+                let j = self.rand((i + 1) as i32) as usize;
+                cand.swap(i, j);
+            }
+            let valid = mov.iter().zip(&cand).all(|(&si, &pid)| self.can_occupy_slot(pid, &self.deploy_slots[si]));
+            if valid {
+                chosen = cand;
+                if !can_differ || chosen != prev || attempt >= 40 {
+                    break;
+                }
+            }
+        }
+        for (&si, pid) in mov.iter().zip(chosen) {
+            self.deploy_slots[si].cur_person = pid;
+        }
+        self.deploy_sel = None;
+        self.apply_deploy_slots();
+        self.sounds.push("SE02.WAV".into());
+        self.message = Some(("고정 장수를 제외하고 무작위로 배치했습니다".into(), 45));
+    }
+
+    pub fn cycle_deploy_focus(&mut self) {
+        let mov: Vec<usize> = (0..self.deploy_slots.len()).filter(|&i| !self.deploy_slots[i].fixed).collect();
+        if mov.is_empty() {
+            return;
+        }
+        self.deploy_focus_idx = (self.deploy_focus_idx + 1) % mov.len();
+        let si = mov[self.deploy_focus_idx];
+        let (x, y, pid) = (self.deploy_slots[si].x, self.deploy_slots[si].y, self.deploy_slots[si].cur_person);
+        self.cursor = (x, y);
+        self.focus_deploy(x, y);
+        if let Some(u) = pid.and_then(|p| self.unit_of(p)) {
+            self.info_unit = Some((u, 180));
+        }
+        self.sounds.push("SE02.WAV".into());
+    }
+
+    pub fn finish_deploy(&mut self) {
+        self.apply_deploy_slots();
+        self.deploy_slots.clear();
+        self.deploy_sel = None;
+        self.deploy_hover_btn = None;
+        if let Some(u) = self.unit_of(0).filter(|&u| self.units[u].visible && self.units[u].hp > 0).or_else(|| self.alive(Side::Player).next()) {
+            let (x, y) = (self.units[u].x, self.units[u].y);
+            self.cursor = (x, y);
+            self.focus(x, y);
+        }
+        if self.pending_intro && self.intro_mask.is_some() {
+            self.pending_intro = false;
+            self.intro = Some(0);
+        }
+        self.sounds.push("SE02.WAV".into());
+        self.phase = Phase::TurnBanner { t: 0, side: Side::Player };
     }
 
     fn sys_units(&self) -> Phase {
@@ -6231,5 +6777,83 @@ mod tests {
                 assert!(diff > 300, "대하(13) 위 방향 {dir} 에서 선박·선체 마스크가 렌더링되어야 함 (diff={diff})");
             }
         }
+    }
+
+    #[test]
+    fn pre_battle_deploy_swap_random_default_and_fixed_rules() {
+        let Some(mut b) = test_battle() else { return };
+        // 조조(0, 고정) · 하후돈(1, 필수 고정) · 장료(2, 자유) · 곽가(22, 자유) · 악진(10, 원군 자유) · 유엽(24, 포차 자유) + 빈 6번 슬롯
+        let u_cao = spawn(&mut b, 0, Side::Player, 0, 20, 2, 2);
+        let u_xia = spawn(&mut b, 1, Side::Player, 9, 20, 3, 2);
+        let u_zl = spawn(&mut b, 2, Side::Player, 9, 20, 4, 2);
+        let u_gj = spawn(&mut b, 22, Side::Player, 27, 20, 5, 2);
+        let u_yj = spawn(&mut b, 10, Side::Player, 3, 20, 1, 8);
+        let u_ly = spawn(&mut b, 24, Side::Player, 15, 20, 6, 2); // 경포차(15)
+        b.units[u_zl].dir = 2;
+        b.units[u_gj].dir = 3;
+        b.units[u_yj].visible = false; // 나중에 op4c 로 등장하는 원군 자리
+        b.units[u_yj].dir = 1;
+        b.sortie = vec![0, 1, 2, 22, 10, 24];
+        b.slot_used[6] = true;
+        b.slot_pos[6] = (7, 2);
+        b.slot_dir[6] = 0;
+
+        assert!(b.start_deploy(&[1], 7), "자유 배치 가능 장수가 있으므로 Phase::Deploy 로 진입해야 함");
+        assert_eq!(b.phase, Phase::Deploy);
+        assert_eq!(b.deploy_slots.len(), 7);
+        assert!(b.deploy_slots[0].fixed && b.deploy_slots[1].fixed, "조조와 필수 출진 장수는 고정");
+        assert!(b.deploy_slots[2..].iter().all(|s| !s.fixed), "나머지 자리(원군·빈칸 포함)는 자유 배치");
+
+        // 고정 장수 스왑 거부 확인
+        assert!(!b.try_swap_deploy(0, 2));
+        assert!(!b.try_swap_deploy(1, 3));
+        assert_eq!((b.units[u_cao].x, b.units[u_cao].y), (2, 2));
+        assert_eq!((b.units[u_xia].x, b.units[u_xia].y), (3, 2));
+
+        // 장료(2번 슬롯: (4,2) dir=2) ↔ 곽가(3번 슬롯: (5,2) dir=3) 직접 교체
+        assert!(b.try_swap_deploy(2, 3));
+        assert_eq!((b.units[u_zl].x, b.units[u_zl].y, b.units[u_zl].dir), (5, 2, 3));
+        assert_eq!((b.units[u_gj].x, b.units[u_gj].y, b.units[u_gj].dir), (4, 2, 2));
+        assert_eq!(b.sortie[2], 22);
+        assert_eq!(b.sortie[3], 2);
+
+        // 곽가(현재 2번 슬롯, 지상) ↔ 악진(4번 슬롯, 원군 숨김) 교체 시 가시성 및 출진 슬롯 동기화
+        assert!(b.try_swap_deploy(2, 4));
+        assert!(!b.units[u_gj].visible && (b.units[u_gj].x, b.units[u_gj].y) == (1, 8));
+        assert!(b.units[u_yj].visible && (b.units[u_yj].x, b.units[u_yj].y) == (4, 2));
+        assert_eq!(b.sortie[4], 22);
+
+        // 지형 제한 확인: (7, 2) 빈 슬롯을 바위산(지형 5)으로 만들면 포차(유엽)는 이동 불가
+        let mtn_idx = (2 * b.cols + 7) as usize;
+        b.terrain[mtn_idx] = 5;
+        assert!(!b.try_swap_deploy(5, 6), "포차는 바위산 지형 슬롯에 배치될 수 없음");
+        b.terrain[mtn_idx] = 0;
+        assert!(b.try_swap_deploy(5, 6), "평지 빈 슬롯으로는 자유 이동 가능");
+        assert_eq!((b.units[u_ly].x, b.units[u_ly].y), (7, 2));
+        assert_eq!(b.sortie[5], usize::MAX);
+        assert_eq!(b.sortie[6], 24);
+
+        // 랜덤 배치: 조조·하후돈은 그대로 고정되고 비고정 슬롯들이 섞임
+        let before_rand: Vec<Option<usize>> = b.deploy_slots.iter().map(|s| s.cur_person).collect();
+        b.anim_tick = 77;
+        b.randomize_deploy();
+        assert_eq!(b.deploy_slots[0].cur_person, Some(0));
+        assert_eq!(b.deploy_slots[1].cur_person, Some(1));
+        let after_rand: Vec<Option<usize>> = b.deploy_slots.iter().map(|s| s.cur_person).collect();
+        assert_ne!(before_rand, after_rand, "랜덤 배치 시 비고정 배치가 변경되어야 함");
+
+        // 기본 배치 복원: 원래 출진 순서·좌표·숨김 상태로 100% 복원
+        b.reset_deploy_default();
+        assert_eq!(&b.sortie[..6], &[0, 1, 2, 22, 10, 24]);
+        assert_eq!((b.units[u_zl].x, b.units[u_zl].y, b.units[u_zl].visible), (4, 2, true));
+        assert_eq!((b.units[u_yj].x, b.units[u_yj].y, b.units[u_yj].visible), (1, 8, false));
+
+        // 전투 시작 확정 시 작전개시 연출 및 1턴 진입
+        b.pending_intro = true;
+        b.intro_mask = Some(crate::engine::duel::Mask { w: 64, h: 16, px: vec![1; 64 * 16], text: "작전개시".into(), size: 48 });
+        b.finish_deploy();
+        assert!(b.deploy_slots.is_empty());
+        assert_eq!(b.intro, Some(0));
+        assert_eq!(b.phase, Phase::TurnBanner { t: 0, side: Side::Player });
     }
 }

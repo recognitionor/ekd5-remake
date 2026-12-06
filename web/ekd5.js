@@ -681,7 +681,7 @@
       else if ("save" in e) { if (!isTestMode) try { if (e.save) localStorage.setItem("ekd5-save", e.save); else localStorage.removeItem("ekd5-save"); } catch (_) {} }
       else if ("log" in e) {
         if (e.log.startsWith("단계 ")) testAutoTitle = false;
-        if (e.log.startsWith("아군 차례 ")) testSkipIntro = false;
+        if (e.log.startsWith("아군 차례 ") || e.log === "출진 배치") testSkipIntro = false;
         console.log("[ekd5]", e.log);
       }
     }

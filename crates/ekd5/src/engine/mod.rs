@@ -922,7 +922,10 @@ impl<A: Assets> Engine<A> {
                 if let Some(b) = self.battle() {
                     if let Some(u) = b.open_info.take() {
                         let side = b.units[u].side;
-                        let list: Vec<usize> = (0..b.units.len()).filter(|&i| b.units[i].side == side && b.units[i].visible && b.units[i].hp > 0).collect();
+                        let in_deploy = !b.deploy_slots.is_empty();
+                        let list: Vec<usize> = (0..b.units.len())
+                            .filter(|&i| b.units[i].side == side && (b.units[i].visible || (in_deploy && side == battle::Side::Player)) && b.units[i].hp > 0)
+                            .collect();
                         let cur = list.iter().position(|&i| i == u).unwrap_or(0);
                         let list = list.into_iter().map(info::Who::Unit).collect();
                         if !self.autoplay {
@@ -1399,12 +1402,28 @@ impl<A: Assets> Engine<A> {
                     }
                 }
                 self.place_sortie();
+                let active_rule = self.sortie_rule.clone().or_else(|| self.last_camp_rule.clone()).or_else(|| self.camp_rule.clone());
+                let forced = active_rule.as_ref().map(|r| r.forced.clone()).unwrap_or_default();
+                let autoplay = self.autoplay;
+                let mut entered_deploy = false;
                 if let Some(b) = self.battle() {
                     if !b.started {
+                        let max_slots = active_rule.as_ref().map(|r| r.max).unwrap_or_else(|| b.slot_used.iter().take(15).filter(|&&u| u).count().max(b.sortie.len()));
                         b.started = true;
-                        b.phase = battle::Phase::TurnBanner { t: 0, side: battle::Side::Player };
                         b.ui = Story::default();
+                        if !autoplay && b.start_deploy(&forced, max_slots) {
+                            entered_deploy = true;
+                        } else {
+                            if b.pending_intro && b.intro_mask.is_some() {
+                                b.pending_intro = false;
+                                b.intro = Some(0);
+                            }
+                            b.phase = battle::Phase::TurnBanner { t: 0, side: battle::Side::Player };
+                        }
                     }
+                }
+                if entered_deploy {
+                    self.log.push("출진 배치".into());
                 }
                 self.vm = Some(vm);
                 return;
@@ -1584,6 +1603,22 @@ impl<A: Assets> Engine<A> {
                     }
                     Scene::Battle(b) => {
                         // 방식 0 = 인물, 1 = 출진 번호 (원작 FUN_004156d3 / FUN_0045b467: 퇴각 상태 3 이면 좌표만, 맵 위 상태 2 면 출발 칸 비추고 이동)
+                        if vm.section == 0 && !b.started {
+                            if a(0) == 1 {
+                                let k = a(2) as usize;
+                                if let Some(p) = b.slot_pos.get_mut(k) {
+                                    *p = (a(3), a(4));
+                                }
+                                if let (Some(sd), Some(d)) = (b.slot_dir.get_mut(k), battle::orig_dir(a(5))) {
+                                    *sd = d;
+                                }
+                            } else {
+                                let pid = a(1) as usize;
+                                if b.sortie.contains(&pid) && !b.s0_scripted_pids.contains(&pid) {
+                                    b.s0_scripted_pids.push(pid);
+                                }
+                            }
+                        }
                         let pid = if a(0) == 1 { b.sortie.get(a(2) as usize).copied() } else { Some(a(1) as usize) };
                         if let Some(u) = pid.and_then(|p| b.unit_of(p)) {
                             if b.units[u].gone && a(0) != 1 {
@@ -2042,10 +2077,15 @@ impl<A: Assets> Engine<A> {
                         return Ok(false);
                     }
                 };
+                let defer_intro = !self.autoplay && vm.section == 0 && self.battle().is_some_and(|b| !b.started);
                 if let Some(b) = self.battle() {
-                    b.intro = Some(0);
                     b.intro_mask = Some(m);
-                    self.wait = Wait::Ticks(31);
+                    if defer_intro {
+                        b.pending_intro = true;
+                    } else {
+                        b.intro = Some(0);
+                        self.wait = Wait::Ticks(31);
+                    }
                 }
             }
             0x62 => {
@@ -2554,6 +2594,9 @@ impl<A: Assets> Engine<A> {
                     let dir = battle::orig_dir(a(3)).unwrap_or(0);
                     let hidden = a(4) == 1;
                     b.slots[i] = (x, y);
+                    if let Some(p) = b.slot_pos.get_mut(i) {
+                        *p = (x, y);
+                    }
                     if let Some(u) = b.slot_used.get_mut(i) {
                         *u = i == 0 || (x, y, a(3), a(4)) != (0, 0, 0, 0);
                     }
@@ -2564,6 +2607,9 @@ impl<A: Assets> Engine<A> {
                     // 마지막 인자 1 = 처음엔 없고 op4c 방식 1 (출진 번호) 로 나중에 등장
                     if let Some(h) = b.slot_hidden.get_mut(i) {
                         *h = hidden;
+                    }
+                    if let Some(ch) = b.slot_cur_hidden.get_mut(i) {
+                        *ch = hidden;
                     }
                     // 도입(op1c) 뒤 선택지 갈래에서 op4b 를 다시 실행해 복병 자리·방향을 바꾸는 전투 (S_20 창정 십면매복) 반영
                     if !b.started {
@@ -2577,7 +2623,10 @@ impl<A: Assets> Engine<A> {
                                 b.units[u].py = (y * battle::CELL) as f32;
                             } else {
                                 b.units[u].visible = true;
-                                b.place_at(u, x, y);
+                                let pos = b.place_at(u, x, y);
+                                if let Some(p) = b.slot_pos.get_mut(i) {
+                                    *p = pos;
+                                }
                             }
                         }
                     }
@@ -2596,9 +2645,14 @@ impl<A: Assets> Engine<A> {
                     }
                     let k = a(2) as usize;
                     if k < 15 {
+                        if !b.started {
+                            if let Some(ch) = b.slot_cur_hidden.get_mut(k) {
+                                *ch = false;
+                            }
+                        }
                         let (x, y) = b.slots.get(k).copied().unwrap_or((0, 0));
                         let dir = b.slot_dir.get(k).copied().unwrap_or(0);
-                        if let Some(&pid) = b.sortie.get(k) {
+                        if let Some(&pid) = b.sortie.get(k).filter(|&&p| p != usize::MAX) {
                             let u = match b.unit_of(pid) {
                                 Some(u) => Some(u),
                                 None => offs.get(&pid).map(|o| {
@@ -2611,7 +2665,12 @@ impl<A: Assets> Engine<A> {
                             };
                             if let Some(u) = u.filter(|&u| !b.units[u].visible && !b.units[u].gone && b.units[u].hp > 0) {
                                 b.units[u].dir = dir;
-                                b.place_at(u, x, y);
+                                let pos = b.place_at(u, x, y);
+                                if !b.started {
+                                    if let Some(p) = b.slot_pos.get_mut(k) {
+                                        *p = pos;
+                                    }
+                                }
                                 b.units[u].visible = true;
                                 b.units[u].fade = 16;
                                 b.ai_dirty = true;
@@ -3298,6 +3357,9 @@ impl<A: Assets> Engine<A> {
         match b.phase.clone() {
             battle::Phase::Script => {}
             battle::Phase::TurnBanner { t, side } => {
+                if b.intro.is_some() {
+                    return;
+                }
                 if t == 0 && side == battle::Side::Player && b.turn > 1 {
                     // 새 턴: 날씨가 옮겨 감 (원작 FUN_00450f0b → FUN_0044c102(.., 0xff)), 바뀌면 날씨 띠 연출
                     if let Some(f) = b.set_weather(0xFF) {
@@ -3425,7 +3487,7 @@ impl<A: Assets> Engine<A> {
         }
         // 승패가 날 만하면 사건 검사를 한 번 더 (승패는 스크립트 op42/op43 사건이 정함)
         let ended = self.battle().is_some_and(|b| {
-            b.started && !matches!(b.phase, battle::Phase::Script | battle::Phase::Over { .. }) && (battle_won(b) || battle_lost(b) || b.turn > b.turn_limit)
+            b.started && !matches!(b.phase, battle::Phase::Script | battle::Phase::Over { .. } | battle::Phase::Deploy) && (battle_won(b) || battle_lost(b) || b.turn > b.turn_limit)
         });
         if !ended {
             self.end_checked = false;
