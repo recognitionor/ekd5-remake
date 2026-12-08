@@ -323,6 +323,7 @@ pub struct Battle {
     pub deploy_sel: Option<usize>,
     pub deploy_focus_idx: usize,
     pub deploy_hover_btn: Option<u8>,
+    hover_cell: Option<(i32, i32)>,
     /// 배치 완료 직후 재생할 "작전개시" 연출 대기 여부
     pub pending_intro: bool,
     pub targets: Vec<usize>,
@@ -624,6 +625,7 @@ impl Battle {
             deploy_sel: None,
             deploy_focus_idx: 0,
             deploy_hover_btn: None,
+            hover_cell: None,
             pending_intro: false,
             targets: Vec::new(),
             win_target: None,
@@ -2973,14 +2975,36 @@ impl Battle {
     }
 
     fn cell_at_screen(&self, mx: i32, my: i32) -> (i32, i32) {
-        ((mx + self.cam.0).div_euclid(CELL), (my + self.cam.1).div_euclid(CELL))
+        ((mx.clamp(0, 639) + self.cam.0).div_euclid(CELL), (my.clamp(0, 479) + self.cam.1).div_euclid(CELL))
     }
 
     /// 사람 차례 입력/진행. 반환: 사건 검사가 필요하면 true
-    /// 전체 지도 위치 (오른쪽 위)
+    /// 전체 지도 위치 (오른쪽 위 — 명령창·책략/도구창·메뉴 중이거나 선택 가능한 칸을 가릴 때는 잠시 숨김)
     fn minimap_rect(&self) -> Option<(i32, i32, i32, i32)> {
         let m = self.minimap.as_ref().filter(|_| self.show_minimap)?;
-        Some((640 - m.w as i32 - 8, 30, m.w as i32, m.h as i32))
+        if matches!(self.phase, Phase::Menu { .. } | Phase::StratList { .. } | Phase::ToolList { .. } | Phase::Sys { .. }) {
+            return None;
+        }
+        let (mx, my, mw, mh) = (640 - m.w as i32 - 8, 30, m.w as i32, m.h as i32);
+        if let Phase::Selected { cells, .. }
+        | Phase::Targeting { cells, .. }
+        | Phase::StratTarget { cells, .. }
+        | Phase::ToolTarget { cells, .. } = &self.phase
+        {
+            let overlaps = |(gx, gy): (i32, i32)| {
+                let (tx, ty) = (gx * CELL - self.cam.0, gy * CELL - self.cam.1);
+                tx + CELL > mx - 4 && tx < mx + mw + 4 && ty + CELL > my - 4 && ty < my + mh + 4
+            };
+            if cells.iter().copied().any(overlaps) {
+                return None;
+            }
+            if let (Phase::StratTarget { unit, sid, .. }, Some(aim)) = (&self.phase, self.strat_aim) {
+                if self.strat_area_cells(*unit, *sid, aim).into_iter().any(overlaps) {
+                    return None;
+                }
+            }
+        }
+        Some((mx, my, mw, mh))
     }
 
     /// 끌어서 화면 옮기기 (어느 단계에서나). 반환: 끌지 않고 뗀 칸 (탭)
@@ -2991,6 +3015,12 @@ impl Battle {
             return None;
         }
         let modal_sys = matches!(self.phase, Phase::Sys { .. });
+        let menu_rect = if let Phase::Menu { unit, .. } = self.phase {
+            let (bx, by) = self.menu_pos(unit);
+            Some((bx, by, 120, self.menu_items(unit).len() as i32 * 30 + 4))
+        } else {
+            None
+        };
         // 전체 지도를 누르면 그곳으로
         if !modal_sys {
             if let (Some((mx, my)), Some((x, y, w, h))) = (inp.mouse, self.minimap_rect()) {
@@ -3010,7 +3040,8 @@ impl Battle {
                 match &mut self.drag {
                     None => self.drag = Some((mx, my, self.cam.0, self.cam.1, false)),
                     Some((sx, sy, cx, cy, moved)) => {
-                        if (mx - *sx).abs() + (my - *sy).abs() > 12 {
+                        let in_menu = menu_rect.is_some_and(|(bx, by, bw, bh)| *sx >= bx && *sx < bx + bw && *sy >= by && *sy < by + bh);
+                        if !in_menu && (mx - *sx).abs() + (my - *sy).abs() > 12 {
                             *moved = true;
                         }
                         if *moved && !modal_sys {
@@ -3055,6 +3086,7 @@ impl Battle {
             self.suppress_tap = false;
         }
         let mut tapped = self.drag_input(inp);
+        self.hover_cell = if inp.hover { inp.mouse.map(|(mx, my)| self.cell_at_screen(mx, my)) } else { None };
         let modal_list = matches!(self.phase, Phase::StratList { .. } | Phase::ToolList { .. } | Phase::Sys { .. });
         // 키보드 (목록 창이 열려 있을 때는 방향키·휠이 전장 커서를 움직이지 않게 함)
         let mut dc = (0, 0);
@@ -3136,9 +3168,16 @@ impl Battle {
                         if mx >= 408 && my >= 384 {
                             return false;
                         }
-                        let has_box = self.deploy_sel.and_then(|i| self.deploy_slots.get(i)).and_then(|s| s.cur_person).is_some() || self.info_unit.is_some();
-                        if has_box && mx < 404 && my >= 384 {
-                            return false;
+                        let box_u = self
+                            .deploy_sel
+                            .and_then(|i| self.deploy_slots.get(i))
+                            .and_then(|s| s.cur_person)
+                            .and_then(|p| self.unit_of(p))
+                            .or_else(|| self.info_unit.map(|x| x.0));
+                        if let Some((ubx, uby)) = box_u.and_then(|u| self.unit_box_pos(u)) {
+                            if mx >= ubx && mx < ubx + 404 && my >= uby && my < uby + 96 {
+                                return false;
+                            }
                         }
                     }
                     if let Some(idx) = self.deploy_slots.iter().position(|s| s.x == c.0 && s.y == c.1) {
@@ -3743,7 +3782,7 @@ impl Battle {
     fn strat_box(&self, n: usize) -> (i32, i32, i32, i32) {
         let vis = n.clamp(1, LIST_VIS) as i32;
         let h = 32 + vis * LIST_ROW_H + 10;
-        (170, (240 - h / 2).max(TOP_BAR + 6), 300, h)
+        (170, (224 - h / 2).max(TOP_BAR + 6), 300, h)
     }
 
     fn clamp_popup_list(&mut self, n: usize) {
@@ -3805,20 +3844,37 @@ impl Battle {
                         self.list_drag = Some((sy, stop, true, usize::MAX));
                         return PopupPick::None;
                     }
-                    let moved = moved || (my - sy).abs() > 8;
+                    let moved = moved || (n > LIST_VIS && (my - sy).abs() >= LIST_ROW_H / 2);
                     if moved && n > LIST_VIS {
                         let t = stop as i32 - (my - sy) / LIST_ROW_H;
                         self.list_top = t.clamp(0, max_top as i32) as usize;
                         self.list_sel = self.list_sel.clamp(self.list_top, (self.list_top + LIST_VIS - 1).min(n - 1));
+                    } else if n <= LIST_VIS && my >= row_y0 && my < row_y1 {
+                        let cur_k = self.list_top + ((my - row_y0) / LIST_ROW_H) as usize;
+                        if cur_k < n {
+                            self.list_sel = cur_k;
+                            self.list_drag = Some((sy, stop, false, cur_k));
+                            return PopupPick::None;
+                        }
                     }
                     self.list_drag = Some((sy, stop, moved, k));
                     return PopupPick::None;
                 }
                 _ => {
                     self.list_drag = None;
-                    if !moved && k < n {
-                        self.list_sel = k;
-                        return PopupPick::Row(k);
+                    if !moved {
+                        let pick_k = inp
+                            .mouse
+                            .and_then(|(mx, my)| {
+                                let right_limit = if n > LIST_VIS { bx + w - 28 } else { bx + w };
+                                (mx >= bx && mx < right_limit && my >= row_y0 && my < row_y1)
+                                    .then(|| self.list_top + ((my - row_y0) / LIST_ROW_H) as usize)
+                            })
+                            .unwrap_or(k);
+                        if pick_k < n {
+                            self.list_sel = pick_k;
+                            return PopupPick::Row(pick_k);
+                        }
                     }
                     return PopupPick::None;
                 }
@@ -3875,13 +3931,98 @@ impl Battle {
         PopupPick::None
     }
 
-    /// 행동 명령창 좌표: 화면 최하단·최우측 부대에서도 창 전체(5줄=154px)가 잘리지 않고 부대를 가리지 않게 배치
+    /// 행동 명령창 좌표: 화면 최하단·최우측 부대에서도 창 전체(5줄=154px)가 잘리지 않고 부대·정보창과 절대 겹치지 않게 배치
     fn menu_pos(&self, u: usize) -> (i32, i32) {
         let (sx, sy) = (self.units[u].x * CELL - self.cam.0, self.units[u].y * CELL - self.cam.1);
         let h = self.menu_items(u).len() as i32 * 30 + 4;
         let bx = if sx + 56 + 120 <= 636 { sx + 56 } else { (sx - 128).max(4) };
-        let by = (sy - 8).clamp(TOP_BAR + 4, 480 - h - 6);
+        let (min_y, max_y) = if bx < 408 {
+            // 부대가 하단 절반(sy >= 240)에 있으면 정보창이 상단(y=28..124)으로 비켜서고, 상단 절반이면 정보창이 하단(y=384..480)에 놓임
+            if sy >= 240 {
+                (TOP_BAR + 104, 480 - h - 6)
+            } else {
+                (TOP_BAR + 4, 380 - h)
+            }
+        } else {
+            (TOP_BAR + 4, 480 - h - 6)
+        };
+        let by = (sy - 8).clamp(min_y, max_y);
         (bx, by)
+    }
+
+    /// 부대 정보창(404×96) 자동 회피 배치: 명령창·책략/도구창·이동/공격/책략 선택 가능 칸과 절대 겹치지 않는 자리에 놓거나 팝업 중에는 숨김
+    fn unit_box_pos(&self, u: usize) -> Option<(i32, i32)> {
+        let un = self.units.get(u)?;
+        let (sx, sy) = (un.x * CELL - self.cam.0, un.y * CELL - self.cam.1);
+        match &self.phase {
+            // 책략·도구 목록 및 시스템 메뉴·이동 연출 중에는 정보창을 띄우지 않아 팝업/부대와 겹치지 않게 함
+            Phase::StratList { .. } | Phase::ToolList { .. } | Phase::Sys { .. } | Phase::Moving { .. } => None,
+            Phase::Menu { unit, .. } => {
+                let usy = self.units[*unit].y * CELL - self.cam.1;
+                Some(if usy >= 240 { (0, TOP_BAR + 4) } else { (0, 384) })
+            }
+            Phase::Deploy => {
+                let slot_hits = |by: i32| -> usize {
+                    let u_hit = usize::from(sx < 408 && sy + CELL > by - 4 && sy < by + 100);
+                    let s_hit = self
+                        .deploy_slots
+                        .iter()
+                        .filter(|s| {
+                            let (tx, ty) = (s.x * CELL - self.cam.0, s.y * CELL - self.cam.1);
+                            tx + CELL > -4 && tx < 408 && ty + CELL > by - 4 && ty < by + 100
+                        })
+                        .count();
+                    u_hit * 100 + s_hit
+                };
+                Some(if slot_hits(384) == 0 || slot_hits(384) <= slot_hits(TOP_BAR + 4) {
+                    (0, 384)
+                } else {
+                    (0, TOP_BAR + 4)
+                })
+            }
+            Phase::Selected { cells, .. }
+            | Phase::Peek { cells, .. }
+            | Phase::Targeting { cells, .. }
+            | Phase::StratTarget { cells, .. }
+            | Phase::ToolTarget { cells, .. } => {
+                let mut guard: Vec<(i32, i32)> = Vec::with_capacity(cells.len() + 20);
+                guard.push((un.x, un.y));
+                if self.hover_cell.is_none() {
+                    guard.push(self.cursor);
+                }
+                guard.extend(cells.iter().copied());
+                if matches!(self.phase, Phase::Selected { .. } | Phase::Peek { .. }) {
+                    guard.extend(self.attack_cells(u, (un.x, un.y)));
+                }
+                if let (Phase::StratTarget { unit, sid, .. }, Some(aim)) = (&self.phase, self.strat_aim) {
+                    guard.extend(self.strat_area_cells(*unit, *sid, aim));
+                }
+                let mm = self.minimap_rect();
+                let hits = |bx: i32, by: i32| -> bool {
+                    if let Some((mx, my, mw, mh)) = mm {
+                        if bx + 404 > mx - 4 && mx + mw > bx - 4 && by + 96 > my - 4 && my + mh > by - 4 {
+                            return true;
+                        }
+                    }
+                    guard.iter().any(|&(gx, gy)| {
+                        let (tx, ty) = (gx * CELL - self.cam.0, gy * CELL - self.cam.1);
+                        tx + CELL > bx - 4 && tx < bx + 408 && ty + CELL > by - 4 && ty < by + 100
+                    })
+                };
+                for (bx, by) in [(0, 384), (0, TOP_BAR + 4), (236, 384), (236, TOP_BAR + 4)] {
+                    if !hits(bx, by) {
+                        return Some((bx, by));
+                    }
+                }
+                if matches!(self.phase, Phase::Peek { .. }) {
+                    Some(if sy >= 240 { (0, TOP_BAR + 4) } else { (0, 384) })
+                } else {
+                    // 화면 네 구석 모두 선택 가능한 칸이 걸쳐 있는 광역 사거리일 때는 칸 선택 동안 정보창을 비워 모든 칸을 노출
+                    None
+                }
+            }
+            _ => Some(if sx < 408 && sy + CELL > 380 { (0, TOP_BAR + 4) } else { (0, 384) }),
+        }
     }
 
 
@@ -5633,8 +5774,12 @@ impl Battle {
             Phase::Selected { unit, .. } | Phase::Peek { unit, .. } | Phase::Menu { unit, .. } | Phase::Targeting { unit, .. } | Phase::Moving { unit, .. } | Phase::StratList { unit, .. } | Phase::StratTarget { unit, .. } | Phase::ToolList { unit, .. } | Phase::ToolTarget { unit, .. } => Some(*unit),
             _ => None,
         };
+        let mut shown_unit_box = None;
         if let Some(u) = sel.or(self.info_unit.filter(|_| matches!(self.phase, Phase::Deploy | Phase::PlayerIdle) && self.dmg_win.is_none()).map(|x| x.0)) {
-            self.draw_unit_box(scr, f, u);
+            if let Some((ubx, uby)) = self.unit_box_pos(u) {
+                self.draw_unit_box(scr, f, u, ubx, uby);
+                shown_unit_box = Some((ubx, uby, 404, 96));
+            }
         }
         if let Some((u, t)) = self.info_unit {
             self.info_unit = (t > 1 && sel.is_none()).then_some((u, t - 1));
@@ -5764,7 +5909,31 @@ impl Battle {
         if let Some((m, _)) = &self.message {
             let mw = (story::text_width(m) + 32).max(220).min(620);
             let mx = 320 - mw / 2;
-            let my = if !self.deploy_slots.is_empty() { 344 } else { 440 };
+            let mut avoid: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(4);
+            if let Some(r) = shown_unit_box {
+                avoid.push(r);
+            }
+            if !self.deploy_slots.is_empty() {
+                avoid.push((0, 384, 640, 96));
+            }
+            match &self.phase {
+                Phase::Menu { unit, .. } => {
+                    let (bx, by) = self.menu_pos(*unit);
+                    avoid.push((bx, by, 120, self.menu_items(*unit).len() as i32 * 30 + 4));
+                }
+                Phase::StratList { list, .. } => avoid.push(self.strat_box(list.len())),
+                Phase::ToolList { list, .. } => avoid.push(self.strat_box(list.len())),
+                Phase::Selected { .. } | Phase::Targeting { .. } | Phase::StratTarget { .. } | Phase::ToolTarget { .. } => {
+                    if self.cursor.1 * CELL - self.cam.1 >= 380 || self.hover_cell.is_some_and(|(_, cy)| cy * CELL - self.cam.1 >= 380) {
+                        avoid.push((0, 340, 640, 140));
+                    }
+                }
+                _ => {}
+            }
+            let my = [440, 344, TOP_BAR + 10, 132, 280]
+                .into_iter()
+                .find(|&cy| !avoid.iter().any(|&(ax, ay, aw, ah)| mx < ax + aw + 4 && mx + mw > ax - 4 && cy < ay + ah + 4 && cy + 32 > ay - 4))
+                .unwrap_or(132);
             frame_box(scr, mx, my, mw, 32);
             draw_text(scr, f, mx + 16, my + 8, m, story::TEXT);
         }
@@ -6352,9 +6521,8 @@ impl Battle {
     }
 
     /// 부대 정보창 (원작 FUN_0044261e / FUN_0044250b: 진영 색 테두리 이름 + 병과 + Lv, 하트·깃털 게이지, 지형 그림)
-    fn draw_unit_box(&self, scr: &mut Screen, f: &Font, u: usize) {
+    fn draw_unit_box(&self, scr: &mut Screen, f: &Font, u: usize, bx: i32, by: i32) {
         let un = &self.units[u];
-        let (bx, by) = (0, 384);
         frame_box(scr, bx, by, 404, 96);
         let nc = match un.side {
             Side::Player => 0x2A,
@@ -6855,5 +7023,93 @@ mod tests {
         assert!(b.deploy_slots.is_empty());
         assert_eq!(b.intro, Some(0));
         assert_eq!(b.phase, Phase::TurnBanner { t: 0, side: Side::Player });
+    }
+
+    #[test]
+    fn bottom_ui_never_overlaps_menu_selectable_tiles_or_popups() {
+        let Some(mut b) = test_battle() else { return };
+        b.cols = 16;
+        b.rows = 14;
+        b.terrain = vec![0; (16 * 14) as usize];
+        b.overlay = vec![0xFF; (16 * 14) as usize];
+        b.minimap = Some(Rc::new(Pic { w: 16 * 6, h: 14 * 6, px: vec![1; 16 * 6 * 14 * 6] }));
+        b.show_minimap = true;
+
+        let u = spawn(&mut b, 22, Side::Player, 27, 30, 0, 13); // 책사(곽가, 책략 다수 보유)
+        let _foe = spawn(&mut b, 80, Side::Enemy, 3, 20, 1, 13);
+
+        // 1) 화면 우하단 끝 경계 픽셀(640, 480) 클릭 시 맵 밖(cols, rows)이 아닌 마지막 칸으로 정확히 변환
+        b.cam = (b.cols * CELL - 640, b.rows * CELL - 480);
+        assert_eq!(b.cell_at_screen(640, 480), (b.cols - 1, b.rows - 1));
+
+        // 2) 모든 칸 좌표에서 Phase::Menu 의 명령창(120×154)과 부대 정보창(404×96)이 단 1px 도 겹치지 않는지 전수 검증
+        for y in 0..b.rows {
+            for x in 0..b.cols {
+                b.units[u].x = x;
+                b.units[u].y = y;
+                b.focus(x, y);
+                b.phase = Phase::Menu { unit: u, from: (x, y) };
+                let (mx, my) = b.menu_pos(u);
+                let mh = b.menu_items(u).len() as i32 * 30 + 4;
+                assert!(mx >= 4 && mx + 120 <= 636 && my >= TOP_BAR + 4 && my + mh <= 474);
+                let (ubx, uby) = b.unit_box_pos(u).expect("Phase::Menu 에서 부대 정보창 표시");
+                let inter_x = mx < ubx + 404 && mx + 120 > ubx;
+                let inter_y = my < uby + 96 && my + mh > uby;
+                assert!(
+                    !(inter_x && inter_y),
+                    "부대({x},{y}) cam={:?} 에서 명령창({mx},{my},120,{mh})과 정보창({ubx},{uby},404,96)이 겹침",
+                    b.cam
+                );
+                assert!(b.minimap_rect().is_none(), "Phase::Menu 중에는 미니맵이 명령창을 가리지 않아야 함");
+            }
+        }
+
+        // 3) 최하단 좌측(0, 13)에서 이동/공격/책략 대상 칸 선택 시 정보창이 상단으로 비켜서서 모든 선택 가능 칸이 100% 노출됨
+        b.units[u].x = 0;
+        b.units[u].y = 13;
+        b.focus(0, 13);
+        let reach = b.reachable(u);
+        b.phase = Phase::Selected { unit: u, cells: reach.clone() };
+        if let Some((ubx, uby)) = b.unit_box_pos(u) {
+            assert_eq!((ubx, uby), (0, TOP_BAR + 4), "좌하단 부대 선택 시 정보창이 좌상단으로 이동해야 함");
+            for &(cx, cy) in &reach {
+                let (tx, ty) = (cx * CELL - b.cam.0, cy * CELL - b.cam.1);
+                let hit = tx + CELL > ubx && tx < ubx + 404 && ty + CELL > uby && ty < uby + 96;
+                assert!(!hit, "이동 가능 칸({cx},{cy})이 정보창({ubx},{uby})에 가려짐");
+            }
+        }
+
+        // 4) 최하단 부대의 명령창에서 '책략' 위를 누른 채 손가락이 18px 흔들려도 카메라가 끌리지 않고 책략 목록이 열림
+        b.phase = Phase::Menu { unit: u, from: (0, 13) };
+        let (mx, my) = b.menu_pos(u);
+        let strat_y = my + 2 + 1 * 30 + 6; // 두 번째 줄 '책략'
+        let cam0 = b.cam;
+        b.update_player(&Input { mouse: Some((mx + 40, strat_y)), click: true, pressed: key::DECIDE, held: key::DECIDE, ..Default::default() });
+        b.update_player(&Input { mouse: Some((mx + 44, strat_y + 18)), held: key::DECIDE, ..Default::default() });
+        b.update_player(&Input { mouse: Some((mx + 44, strat_y + 18)), ..Default::default() });
+        assert_eq!(b.cam, cam0, "명령창 내부 터치 중 전장 카메라가 끌리면 안 됨");
+        assert!(matches!(b.phase, Phase::StratList { .. }), "최하단 명령창에서 손가락 미세 흔들림 후에도 책략 창이 열려야 함");
+        assert!(b.unit_box_pos(u).is_none(), "책략 목록 팝업 중에는 하단 정보창이 숨겨져 겹치지 않아야 함");
+        assert!(b.minimap_rect().is_none(), "책략 목록 팝업 중에는 미니맵이 숨겨져야 함");
+
+        // 5) 12개 이하(비스크롤) 책략 목록에서 손가락이 14px 흔들려도 클릭이 씹히지 않고 책략 대상 선택으로 진입
+        let short_list: Vec<u8> = b.known_strategies(u).into_iter().take(6).collect();
+        if let Some(&first_sid) = short_list.first() {
+            b.units[u].mp = 999;
+            b.weather_pos = 0; // 맑음 보장
+            b.phase = Phase::StratList { unit: u, from: (0, 13), list: short_list.clone() };
+            b.list_top = 0;
+            b.list_sel = 0;
+            let (sbx, sby, _, _) = b.strat_box(short_list.len());
+            let row0_y = sby + 30 + 4;
+            b.update_player(&Input { mouse: Some((sbx + 60, row0_y)), click: true, pressed: key::DECIDE, held: key::DECIDE, ..Default::default() });
+            b.update_player(&Input { mouse: Some((sbx + 60, row0_y + 14)), held: key::DECIDE, ..Default::default() });
+            b.update_player(&Input { mouse: Some((sbx + 60, row0_y + 14)), ..Default::default() });
+            assert!(
+                matches!(b.phase, Phase::StratTarget { sid, .. } if sid == first_sid),
+                "비스크롤 책략 목록에서 미세 이동 후 손을 뗐을 때 책략이 정상 선택되어야 함: {:?}",
+                b.phase
+            );
+        }
     }
 }

@@ -264,12 +264,14 @@
   addEventListener("keyup", (e) => { const b = KEYMAP[e.code]; if (b) held &= ~b; });
   function toGame(e) {
     const r = canvas.getBoundingClientRect();
+    const cx = (v) => Math.min(639, Math.max(0, Math.floor(v)));
+    const cy = (v) => Math.min(479, Math.max(0, Math.floor(v)));
     // 앱을 돌려 그렸으면 (세로 폰에서 가로 고정 등) 좌표도 돌림
     if (document.body.classList.contains("rotcw"))
-      return [Math.round((e.clientY - r.top) * 640 / r.height), Math.round((r.right - e.clientX) * 480 / r.width)];
+      return [cx((e.clientY - r.top) * 640 / r.height), cy((r.right - e.clientX) * 480 / r.width)];
     if (document.body.classList.contains("rotccw"))
-      return [Math.round((r.bottom - e.clientY) * 640 / r.height), Math.round((e.clientX - r.left) * 480 / r.width)];
-    return [Math.round((e.clientX - r.left) * 640 / r.width), Math.round((e.clientY - r.top) * 480 / r.height)];
+      return [cx((r.bottom - e.clientY) * 640 / r.height), cy((e.clientX - r.left) * 480 / r.width)];
+    return [cx((e.clientX - r.left) * 640 / r.width), cy((e.clientY - r.top) * 480 / r.height)];
   }
   // 누르고 있는 동안 결정 키를 계속 누른 것으로 보냄 (전장 끌어서 스크롤)
   let ptrDown = 0;
