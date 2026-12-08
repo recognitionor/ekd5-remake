@@ -13,6 +13,19 @@ if [ -s "$HOME/.nvm/nvm.sh" ]; then
   set -e
 fi
 
+# 다중 작업 환경 보호: 다른 환경에서 푸시한 최신 커밋을 누락한 채 구버전을 덮어써 배포하는 사고 방지
+if [ -d .git ] && git fetch origin main >/dev/null 2>&1; then
+  if ! git merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
+    if [ -z "$(git status --porcelain --untracked-files=no)" ]; then
+      echo "원격(origin/main) 최신 커밋을 자동 반영합니다 (git pull --ff-only)..."
+      git pull --ff-only origin main
+    else
+      echo "오류: 다른 작업 환경에서 푸시된 최신 커밋이 origin/main 에 있습니다. 먼저 로컬 변경 사항을 정리하고 git pull 을 실행해 주세요." >&2
+      exit 1
+    fi
+  fi
+fi
+
 if [ ! -f data/DATA.E5 ]; then
   echo "오류: data/DATA.E5 가 없습니다. 먼저 ./scripts/setup.sh 로 게임 자료를 준비해 주세요." >&2
   exit 1

@@ -1,5 +1,8 @@
 # ekd5-remake — 삼국지 영걸전 조조전(1998, 코에이) Rust/WASM 리메이크
 
+> **[필수 — 다중 환경 Git 동기화 규칙 (모든 환경 공통)]**
+> 이 프로젝트는 **두 개의 작업 환경에서 번갈아 작업**하므로, 어떤 환경·세션에서든 **모든 작업을 시작하기 전에 반드시 가장 먼저 `git status -sb` 확인 후 `git pull --ff-only` 를 실행해 `origin/main` 최신 커밋을 받아 놓은 상태에서 작업을 시작**해야 합니다(미커밋 수정으로 충돌 우려 시 임의 덮어쓰기 금지, 사용자 확인). 작업 완료 후에는 즉시 `commit` & `push` 해 다른 환경과 항상 동기화를 유지합니다.
+
 원본: `orig/삼국지 조조전` (`EKD5.EXE` 분석). 원본 데이터·파생물은 공개 저장소 커밋 금지 (`data/`, `re/out/`, `orig/`, `orig-cd/`, `deploy/`, `LOCAL.md` gitignore — 모두 비공개 `recognitionor/ekd5-private` 에 백업됨).
 배포: Cloudflare Pages (비밀번호 잠금 — 사이트 주소·비밀번호는 저장소 밖/로컬 전용 `LOCAL.md` 에만 보관하며 커밋·문서·응답에 절대 노출 금지) — `./scripts/deploy.sh`.
 커밋: `git -c user.name=recognitionor -c user.email=32305874+recognitionor@users.noreply.github.com commit`
