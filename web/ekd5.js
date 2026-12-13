@@ -148,7 +148,8 @@
   async function fetchFile(name) {
     if (inflight.has(name)) return;
     inflight.add(name); loading++;
-    if (name.startsWith("@txt/")) {
+    // 엔진이 파일 이름을 대문자로 바꿔 요청하므로 "@TXT/" 로 옴 (예전에는 이 검사에 걸리지 않아 서버에 404 요청 → 비트맵 글꼴로 대신 그렸음)
+    if (/^@txt\//i.test(name)) {
       try {
         const [, h, ...rest] = name.split("/");
         const b = await textMask(parseInt(h, 10), rest.join("/"));
@@ -195,50 +196,91 @@
     }).catch(() => {});
     return h;
   }
-  // 소리 설정 (기억): 배경음악·효과음 켜고 끄기
-  let bgmOn = true, sfxOn = true;
-  try { bgmOn = localStorage.getItem("ekd5-bgm") !== "0"; sfxOn = localStorage.getItem("ekd5-sfx") !== "0"; } catch (_) {}
-  function playWav(name, vol = 1) {
+  // 소리 설정 (기억): 배경음악·효과음 켜고 끄기, 음량, 다른 앱 소리와 같이 듣기
+  let bgmOn = true, sfxOn = true, mixOn = true, vol = 0.5;
+  try {
+    bgmOn = localStorage.getItem("ekd5-bgm") !== "0"; sfxOn = localStorage.getItem("ekd5-sfx") !== "0";
+    mixOn = localStorage.getItem("ekd5-mix") !== "0";
+    const v = parseFloat(localStorage.getItem("ekd5-vol")); if (v > 0 && v <= 1) vol = v;
+  } catch (_) {}
+  // 기본 음량: 예전 (음악 0.8 · 효과음 0.7, 아이폰은 음악 음량 조절이 안 돼 1.0) 보다 작게. 전체 음량 × 종류별 기준
+  const BGM_BASE = 0.6, SFX_BASE = 1.0;
+  function playWav(name, v = 1) {
     if (!audioOk || !actx || !sfxOn) return;
-    sfxPlay(name, vol, false);
+    sfxPlay(name, v * vol * SFX_BASE, false);
   }
   // 반복 효과음 (원작 op23 방식 0) 과 배경음악 (원작 CD 트랙 → data/BGMnn.m4a, 반복)
-  let loopFx = null, loopWant = null, bgm = null, bgmTrack = -1, bgmWant = -1;
+  // 배경음악도 Web Audio 로 (예전 <audio> 는 아이폰에서 음량이 안 바뀌고, 안드로이드에서 유튜브 등 다른 앱 소리를 멈추게 함)
+  let loopFx = null, loopWant = null, bgmTrack = -1, bgmWant = -1;
+  let bgmNode = null, bgmGain = null, bgmStartAt = 0, bgmOffset = 0;
+  const bgmBufs = new Map();
   function setLoop(name) {
     loopWant = name || null;
     if (loopFx) { loopFx.stop(); loopFx = null; }
-    if (name && audioOk && actx && sfxOn) loopFx = sfxPlay(name, 0.6, true);
+    if (name && audioOk && actx && sfxOn) loopFx = sfxPlay(name, 0.6 * vol * SFX_BASE, true);
+  }
+  function bgmBuffer(n) {
+    let p = bgmBufs.get(n);
+    if (!p) {
+      p = fetch(DATA + "BGM" + String(n).padStart(2, "0") + ".m4a").then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+        .then((b) => new Promise((ok, no) => actx.decodeAudioData(b, ok, no)));
+      p.catch(() => bgmBufs.delete(n));
+      bgmBufs.set(n, p);
+      // 풀어 둔 음악은 메모리를 많이 써서 최근 두 곡만 둠
+      while (bgmBufs.size > 2) bgmBufs.delete(bgmBufs.keys().next().value);
+    }
+    return p;
+  }
+  // 지금 곡 멈춤 (keep: 이어서 틀 자리 기억)
+  function bgmStop(keep) {
+    if (!bgmNode) return;
+    if (keep && actx) bgmOffset = Math.max(0, actx.currentTime - bgmStartAt);
+    try { bgmNode.stop(); } catch (_) {}
+    try { bgmGain.disconnect(); } catch (_) {}
+    bgmNode = null; bgmGain = null;
+  }
+  function bgmStart(retry = 0) {
+    if (!audioOk || !bgmOn || !actx || bgmTrack < 0 || bgmNode) return;
+    const n = bgmTrack;
+    bgmBuffer(n).then((buf) => {
+      if (n !== bgmTrack || bgmNode || !actx || !bgmOn) return;
+      const g = actx.createGain(); g.gain.value = vol * BGM_BASE; g.connect(actx.destination);
+      const s = actx.createBufferSource(); s.buffer = buf; s.loop = true; s.connect(g);
+      const off = buf.duration > 0 ? bgmOffset % buf.duration : 0;
+      s.start(0, off);
+      bgmStartAt = actx.currentTime - off; bgmNode = s; bgmGain = g;
+    }).catch(() => { if (retry < 2 && n === bgmTrack) setTimeout(() => bgmStart(retry + 1), 800); });
   }
   function setMusic(n) {
     bgmWant = n;
-    if (!audioOk || !bgmOn) { if (bgm) { bgm.pause(); bgm = null; } bgmTrack = -1; return; }
-    if (n === bgmTrack) return;
-    if (bgm) { bgm.pause(); bgm = null; }
-    bgmTrack = n;
-    if (n >= 0) {
-      bgm = new Audio(DATA + "BGM" + String(n).padStart(2, "0") + ".m4a");
-      bgm.loop = true; bgm.volume = 0.8; bgm.play().catch(() => {});
-    }
+    if (!audioOk || !bgmOn) { bgmStop(false); bgmTrack = -1; return; }
+    if (n !== bgmTrack) { bgmStop(false); bgmOffset = 0; bgmTrack = n; }
+    if (n >= 0) bgmStart();
   }
-  // 아이폰 소리 방식: 배경음악을 켜면 playback (무음 스위치와 상관없이 남, 다른 앱 음악은 멈춤),
-  // 끄면 ambient (다른 앱 음악과 같이 남, 무음 스위치를 따름)
-  function setSession() { try { if (navigator.audioSession) navigator.audioSession.type = bgmOn ? "playback" : "ambient"; } catch (_) {} }
+  function applyVolume() {
+    if (bgmGain) bgmGain.gain.value = vol * BGM_BASE;
+    setLoop(loopWant);
+  }
+  // 아이폰 소리 방식 (배경음악 켜고 끄기와 따로):
+  //  - 같이 듣기 켬 (기본) = ambient: 유튜브 등 다른 앱 소리와 같이 남. 대신 무음 스위치를 켜 두면 게임 소리도 꺼짐 (iOS 규칙)
+  //  - 같이 듣기 끔 = playback: 무음 스위치와 상관없이 남. 대신 다른 앱 소리는 멈춤
+  // (예전에는 배경음악을 끄면 ambient 로 바뀌어, 무음 스위치가 켜진 아이폰에서는 효과음까지 전부 안 났음)
+  function setSession() { try { if (navigator.audioSession) navigator.audioSession.type = mixOn ? "ambient" : "playback"; } catch (_) {} }
   setSession();
   // 아이폰은 AudioContext 도 터치 안에서 만들거나 다시 깨워야 소리가 남
   // 아이폰은 앱 전환·화면 잠금·전화 뒤 AudioContext 가 멈춘 채(interrupted, 또는 running 인데 소리 없음) 남는 일이 있음
   // → 화면에 다시 돌아온 뒤 첫 터치 때 새로 만듦 (풀어 둔 소리 버퍼는 그대로 씀)
   let ctxStale = false;
-  // 화면을 끄거나 다른 앱으로 가면 음악·동영상을 멈추고, 돌아오면 이어서 (오디오 세션 playback 이면 아이폰은 꺼진 화면에서도 계속 틂)
-  let bgmPausedByHide = false;
+  // 화면을 끄거나 다른 앱으로 가면 음악·동영상을 멈추고, 돌아오면 이어서
   const onHide = () => {
     ctxStale = true;
-    if (bgm && !bgm.paused) { bgm.pause(); bgmPausedByHide = true; }
+    bgmStop(true);
+    if (actx && actx.state === "running") actx.suspend().catch(() => {});
     const mv = document.getElementById("movie");
     if (mv && !mv.paused) mv.pause();
   };
   const onShow = () => {
-    if (bgmPausedByHide && bgm && bgmOn && bgmTrack >= 0) bgm.play().catch(() => {});
-    bgmPausedByHide = false;
+    if (actx && actx.state !== "closed") actx.resume().then(() => bgmStart()).catch(() => {});
     const mv = document.getElementById("movie");
     if (mv && mv.classList.contains("on") && mv.paused) mv.play().catch(() => {});
   };
@@ -247,10 +289,12 @@
   addEventListener("pageshow", () => { if (!document.hidden) onShow(); });
   function newCtx() {
     const old = actx;
+    bgmStop(true);
     try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) { actx = null; }
     if (old) try { old.close().catch(() => {}); } catch (_) {}
     if (actx && actx.state !== "running") actx.resume().catch(() => {});
     if (loopWant) setLoop(loopWant);
+    bgmStart();
   }
   const unlockAudio = () => {
     if (!actx || ctxStale || actx.state === "closed" || actx.state === "interrupted") { ctxStale = false; newCtx(); }
@@ -433,7 +477,12 @@
 
   // ---------- 소리 설정 창 ----------
   const sndPanel = document.getElementById("sndPanel"), sndBgm = document.getElementById("sndBgm"), sndSfx = document.getElementById("sndSfx");
-  const sndLabels = () => { sndBgm.textContent = "배경음악: " + (bgmOn ? "켜짐 🔊" : "꺼짐 🔇"); sndSfx.textContent = "효과음: " + (sfxOn ? "켜짐 🔊" : "꺼짐 🔇"); };
+  const sndVol = document.getElementById("sndVol"), sndMix = document.getElementById("sndMix");
+  const sndLabels = () => {
+    sndBgm.textContent = "배경음악: " + (bgmOn ? "켜짐 🔊" : "꺼짐 🔇"); sndSfx.textContent = "효과음: " + (sfxOn ? "켜짐 🔊" : "꺼짐 🔇");
+    if (sndVol) sndVol.textContent = "음량: " + Math.round(vol * 100) + "%";
+    if (sndMix) sndMix.textContent = "다른 앱 소리와 같이 듣기: " + (mixOn ? "켜짐" : "꺼짐");
+  };
   sndLabels();
   document.getElementById("snd").addEventListener("click", (e) => { e.preventDefault(); unlockAudio(); sndPanel.style.display = sndPanel.style.display === "flex" ? "none" : "flex"; });
   document.getElementById("sndClose").addEventListener("click", () => { sndPanel.style.display = "none"; });
@@ -445,11 +494,24 @@
   else installBtn.addEventListener("click", () => { sndPanel.style.display = "none"; window.ekd5Install.open(); });
   sndBgm.addEventListener("click", () => {
     bgmOn = !bgmOn; try { localStorage.setItem("ekd5-bgm", bgmOn ? "1" : "0"); } catch (_) {}
-    setSession(); setMusic(bgmWant); sndLabels();
+    unlockAudio(); setMusic(bgmWant); sndLabels();
   });
   sndSfx.addEventListener("click", () => {
     sfxOn = !sfxOn; try { localStorage.setItem("ekd5-sfx", sfxOn ? "1" : "0"); } catch (_) {}
-    setLoop(loopWant); sndLabels();
+    unlockAudio(); setLoop(loopWant); sndLabels();
+  });
+  // 음량: 25 → 50 (기본) → 75 → 100 → 25 %
+  if (sndVol) sndVol.addEventListener("click", () => {
+    const steps = [0.25, 0.5, 0.75, 1];
+    vol = steps[(steps.findIndex((s) => Math.abs(s - vol) < 0.01) + 1) % steps.length];
+    try { localStorage.setItem("ekd5-vol", String(vol)); } catch (_) {}
+    unlockAudio(); applyVolume(); sndLabels();
+    if (audioOk) playWav("SE02.WAV");
+  });
+  // 아이폰 오디오 세션 바꾸기 — 바꾼 뒤 AudioContext 를 새로 만들어야 확실히 적용됨 (지금 누른 동작 안에서)
+  if (sndMix) sndMix.addEventListener("click", () => {
+    mixOn = !mixOn; try { localStorage.setItem("ekd5-mix", mixOn ? "1" : "0"); } catch (_) {}
+    setSession(); ctxStale = true; unlockAudio(); sndLabels();
   });
 
   // ---------- 새 버전 알림 (홈 화면 앱은 새로고침 단추가 없음) ----------
@@ -607,12 +669,12 @@
   function endMovie() {
     if (!movie.classList.contains("on")) return;
     movie.pause(); movie.removeAttribute("src"); movie.load(); movie.classList.remove("on");
-    if (bgm && bgmTrack >= 0 && bgmOn) bgm.play().catch(() => {});
+    if (bgmTrack >= 0 && bgmOn) bgmStart();
     w.movie_done();
   }
   function playMovie(name) {
-    if (bgm) bgm.pause();
-    movie.src = DATA + name; movie.muted = !audioOk; movie.classList.add("on");
+    bgmStop(true);
+    movie.src = DATA + name; movie.muted = !audioOk; movie.volume = vol; movie.classList.add("on");
     movie.play().catch(() => { movie.muted = true; movie.play().catch(endMovie); });
   }
   movie.addEventListener("ended", endMovie);
